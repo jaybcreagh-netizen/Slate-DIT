@@ -57,6 +57,7 @@ Core capabilities:
 | `ui_components.py` | ~730 | Reusable widgets/dialogs: `ToggleSwitch`, `ModernDropdown`, `DropFrame`, `PathListWidget`/`AnimatedPathListWidget`, `PathListItem`, `JobListItem`, plus `SettingsDialog`, `ProjectManagerDialog`, `MetadataDialog`, `MHLVerifyDialog`. |
 | `report_manager.py` | ~340 | PDF generation (transfer report w/ branding + thumbnails/filmstrips, contact sheet, MHL verify report), MHL manifest writer, CSV log writer. Delegates heavy work to `ReportWorker`. |
 | `utils.py` | ~90 | Icon resolution (SF Symbols on macOS via `QIcon.fromTheme`, qtawesome fallback), byte/ETA formatting, ffmpeg presence check (cached), path-template token resolution, **`paths_overlap`/`find_source_dest_conflicts` overlap guards**. |
+| `services.py` | ~110 | **MainWindow decompression, phase 1**: `DriveMonitorService` (owns the 3 s volume poll; emits `drives_added`/`drives_removed`/`error`) and `EjectService` (pending-eject queue + single-flight chain). No widget imports — dialogs stay in `MainWindow` slots. |
 | `camera_detect.py` | ~90 | **Card auto-identification** (pure heuristics + `CameraDetectWorker` QThread): recognizes ARRI / RED / Blackmagic / Sony / Canon / DJI folder structures and reel IDs from volume/dir naming; falls back to Generic when media exists, None otherwise. Fired on source-add (`PathListWidget.path_added`), pre-fills `source_metadata[path].camera` (never overwrites manual entries). |
 | `db.py` | ~180 | **SQLite persistence backbone** (`~/DIT_Projects/slate.db`, WAL mode, thread-safe via `RLock`): `jobs` table journals every queue transition (uid+project unique; payload/report JSON columns); `file_hashes` checksum cache keyed `(path, size, mtime, hash_type)` for instant re-verification. Interrupted-job queries power crash recovery. |
 | `app_logger.py` | 35 | Rotating file logger (`~/Library/Logs/Slate/slate.log`, 1 MB × 3); all modules log via `get_logger()`. |
@@ -238,10 +239,18 @@ merges all completed copy jobs into one consolidated report.
 **Remaining / accepted risks:**
 
 1. **macOS icon rendering**: `get_icon` uses `QIcon.fromTheme(SF-symbol-name)` on darwin — nonstandard; verify icons actually render on a real deployment, else route macOS through qtawesome too.
-2. **MHL namespace URI**: writer emits the ASC v1.0 namespace; validate against real-world manifests (Silverstack / ShotPut Pro / YoYotta) before trusting interop.
+2. **MHL interop validation**: gen-1 writer uses the ASC v1.0 namespace and the gen-2 *reader* was tested against synthetic shapes only — validate both against real-world manifests (Silverstack / ShotPut Pro / YoYotta / asc-mhl CLI) before trusting in production.
 3. **~83 MB `resources_rc.py`** in LFS — contents unaudited; regenerate from `resources.qrc` when convenient.
 4. **Windows paths** (PowerShell eject, `os.startfile`) exist but are untested; CI covers ubuntu/macos only.
 5. `resources_rc.py` must be materialized (`git lfs pull`) before the app can run from a fresh clone.
+
+**Pre-release checklist (industry distribution):**
+- [ ] macOS codesign + notarize (`codesign --deep --force --options runtime`, then notarytool); unsigned apps are Gatekeeper-blocked
+- [ ] Validate MHL interop against real vendor manifests (see risk 2)
+- [ ] GUI walkthrough: presets, roles, resume prompt, retry, .ascmhl verify
+- [ ] Regenerate `resources_rc.py` from `resources.qrc`; audit the 83 MB payload
+- [ ] Decide version bump (`config.APP_VERSION` still says "1.0.1 (Shippable)")
+- [ ] Windows smoke test if multi-platform is a goal
 
 **Added 2026-08-22 (overhaul waves):**
 - **Offload Presets**: save/apply/delete full transfer setups (`preset_manager.py`, toolbar + File menu, `OffloadPresetDialog`). Presets store destinations, checksum, all four toggles, and the naming preset.
@@ -250,6 +259,9 @@ merges all completed copy jobs into one consolidated report.
 - **Destination roles** (2026-08-22): Primary/Secondary/Tertiary badges on destination cards, context-menu switching, persisted in project state/presets/templates, stamped into reports and PDF/CSV columns.
 - **Per-file retry** (2026-08-22): right-click a completed job with failures ▸ "Retry N Failed Files" — rebuilds a minimal follow-up job containing only failed sources (`JobManager.retry_failed_files`); skip_existing keeps good copies untouched.
 - **Card auto-detection** (2026-08-22): adding a source triggers `camera_detect.detect_card` on a worker thread; identified system/reel/clip-count shows in the status bar and pre-fills source metadata for reports and naming tokens.
+- **ASC MHL gen-2 verification** (2026-08-22): `MHLVerifyWorker` accepts an `.ascmhl` folder as the manifest — picks the latest generation file, parses tolerantly (namespaced or not; hash as child element `<xxh64>/<md5>/<hash>` or attribute; size via `<size>`), verifies against the folder's parent. Dialog gained an ".ascmhl folder" picker. **Gen-2 export intentionally deferred** until validated against real Pomfort/asc-mhl output.
+- **Service extraction** (2026-08-22): drive monitoring + ejection moved out of MainWindow into `services.py` (phase 1 of decomposition).
+- **Live scan feedback** (2026-08-22): `ScanWorker.scan_progress` → status bar shows "Scanning <card>: N files (X GB)" while the Add-Job scan runs.
 - **CI**: `.github/workflows/ci.yml` — ruff (E9,F via `ruff.toml`) + test suites on macOS & Ubuntu, Python 3.11.
 - **Tests**: `tests/test_transfer_logic.py` (12 checks), `tests/test_job_manager_flow.py` (JobManager integration incl. crash→requeue→complete simulation, DB-row assertions), `tests/test_db.py` (schema, journal lifecycle, import dedupe, hash-cache keys). Run with `venv/bin/python tests/<file>`.
 
