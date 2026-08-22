@@ -2,10 +2,11 @@ import os
 import sys
 import shutil
 import tempfile
+import xxhash
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from workers import TransferWorker, MHLVerifyWorker
+from workers import TransferWorker, MHLVerifyWorker, _parse_ascmhl_dir
 from app_models import Job, JobStatus
 from utils import paths_overlap, find_source_dest_conflicts, resolve_path_template
 
@@ -175,6 +176,81 @@ def test_mhl_roundtrip():
     print('PASS: MHL roundtrip parse matches transfer checksum')
 
 
+def _xxh64_of(path, chunk=4 * 1024 * 1024):
+    h = xxhash.xxh64()
+    with open(path, 'rb') as f:
+        while chunk_bytes := f.read(chunk):
+            h.update(chunk_bytes)
+    return h.hexdigest()
+
+
+def test_ascmhl_generation_parse_and_verify():
+    size = 1 * 1024 * 1024
+    gen_name = '0001_card_20260822_120000.ascmhl'
+    variants = {
+        'namespaced': (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<ascmhl xmlns="urn:ASC:MHL:v2.0" version="2.0" hashformat="xxh64">\n'
+            ' <creatorinfo><tool>TestTool</tool></creatorinfo>\n'
+            ' <processes><process type="generate"><generationnumber>1</generationnumber></process></processes>\n'
+            ' <hashes>\n'
+            '  <hash><path>a.mov</path><size>{SIZE}</size><hash>{CHECKSUM}</hash></hash>\n'
+            ' </hashes>\n'
+            '</ascmhl>\n'
+        ),
+        'attribute_style': (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<ascmhl version="2.0">\n'
+            ' <creatorinfo/>\n'
+            ' <hashes>\n'
+            '  <hash xxh64="{CHECKSUM}"><path>a.mov</path><size>{SIZE}</size></hash>\n'
+            ' </hashes>\n'
+            '</ascmhl>\n'
+        ),
+    }
+    for label, template in variants.items():
+        tmp = tempfile.mkdtemp()
+        try:
+            delivery_root = os.path.join(tmp, 'delivery')
+            movie = os.path.join(delivery_root, 'a.mov')
+            write_file(movie, 1)
+            ascmhl_dir = os.path.join(delivery_root, '.ascmhl')
+            os.makedirs(ascmhl_dir)
+            checksum = _xxh64_of(movie)
+            xml = template.replace('{SIZE}', str(size)).replace('{CHECKSUM}', checksum)
+            with open(os.path.join(ascmhl_dir, gen_name), 'w') as f:
+                f.write(xml)
+            job = Job(id='g2', job_type='mhl_verify', mhl_file=ascmhl_dir,
+                      target_dir=delivery_root, status=JobStatus.QUEUED)
+            worker = MHLVerifyWorker(job)
+            reports = []
+            worker.job_finished.connect(reports.append)
+            worker.run()
+            report = reports[0]
+            assert report['status'] == 'Completed', report
+            assert report['verified_count'] == 1, report
+            assert report['files'][0]['status'] == 'Verified', report['files'][0]
+            assert report.get('ascmhl') is True
+            assert 'generation_file' in report and report['generation_file'] == gen_name
+            assert report['target_dir'] == delivery_root
+            print(f'PASS: ASC MHL gen-2 {label} parse + verify')
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    empty_root = tempfile.mkdtemp()
+    try:
+        empty_dir = os.path.join(empty_root, '.ascmhl')
+        os.makedirs(empty_dir)
+        raised = False
+        try:
+            _parse_ascmhl_dir(empty_dir)
+        except ValueError:
+            raised = True
+        assert raised, 'empty .ascmhl dir must raise ValueError'
+        print('PASS: empty .ascmhl folder raises ValueError')
+    finally:
+        shutil.rmtree(empty_root, ignore_errors=True)
+
+
 def test_overlap_detection():
     assert paths_overlap('/a/b', '/a/b/c')
     assert paths_overlap('/a/b/c', '/a/b')
@@ -240,6 +316,7 @@ if __name__ == '__main__':
     test_resume_partial_true_cleans_and_recopies()
     test_eject_flag_only_on_clean_success()
     test_mhl_roundtrip()
+    test_ascmhl_generation_parse_and_verify()
     test_overlap_detection()
     test_template_resolver()
     test_job_model_roundtrip()
