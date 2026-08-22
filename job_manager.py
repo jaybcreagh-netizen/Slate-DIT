@@ -89,9 +89,17 @@ class JobManager(QObject):
 
         self.scan_worker = ScanWorker(job_params)
         self.scan_worker.scan_finished.connect(self.on_scan_finished)
-        self.scan_worker.finished.connect(lambda: self.window._set_controls_enabled(True))
+        self.scan_worker.scan_progress.connect(self._relay_scan_progress)
+        self.scan_worker.finished.connect(self._on_scan_thread_finished)
         self.window._set_controls_enabled(False)
         self.scan_worker.start()
+
+    def _relay_scan_progress(self, file_count, total_size, source_name):
+        self.window.on_scan_progress(file_count, total_size, source_name)
+
+    def _on_scan_thread_finished(self):
+        self.window._set_controls_enabled(True)
+        self.window.clear_scan_status()
 
     def on_scan_finished(self, job_params):
         job_id = f"Job_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{len(self.get_all_jobs()) + 1}"

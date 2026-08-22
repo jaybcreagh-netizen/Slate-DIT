@@ -541,14 +541,18 @@ class MHLVerifyDialog(QDialog):
         layout = QFormLayout(self)
         layout.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
         self.mhl_path_edit = QLineEdit()
-        self.mhl_path_edit.setPlaceholderText("Select the .mhl manifest file")
+        self.mhl_path_edit.setPlaceholderText("Select an .mhl file or an .ascmhl folder")
         browse_mhl_btn = QPushButton("Browse...")
         browse_mhl_btn.setObjectName("ToolbarButton")
         browse_mhl_btn.clicked.connect(self.browse_mhl)
+        browse_ascmhl_btn = QPushButton("Choose .ascmhl folder...")
+        browse_ascmhl_btn.setObjectName("ToolbarButton")
+        browse_ascmhl_btn.clicked.connect(self.browse_ascmhl_dir)
         mhl_layout = QHBoxLayout()
         mhl_layout.addWidget(self.mhl_path_edit)
         mhl_layout.addWidget(browse_mhl_btn)
-        layout.addRow(QLabel("<b>MHL Manifest File:</b>"), mhl_layout)
+        mhl_layout.addWidget(browse_ascmhl_btn)
+        layout.addRow(QLabel("<b>MHL Manifest (.mhl) or .ascmhl folder:</b>"), mhl_layout)
         self.target_dir_edit = QLineEdit()
         self.target_dir_edit.setPlaceholderText("Select the root directory to verify")
         browse_dir_btn = QPushButton("Browse...")
@@ -569,12 +573,30 @@ class MHLVerifyDialog(QDialog):
         path, _ = QFileDialog.getOpenFileName(self, "Select MHL File", "", "MHL Files (*.mhl)")
         if path:
             self.mhl_path_edit.setText(path)
+    def browse_ascmhl_dir(self):
+        path = QFileDialog.getExistingDirectory(self, "Select .ascmhl Folder")
+        if path:
+            if os.path.basename(os.path.normpath(path)) != '.ascmhl':
+                QMessageBox.warning(self, "Invalid Folder", "The selected folder must be named '.ascmhl'.")
+                return
+            self.mhl_path_edit.setText(path)
     def browse_dir(self):
         path = QFileDialog.getExistingDirectory(self, "Select Target Directory")
         if path:
             self.target_dir_edit.setText(path)
     def check_inputs(self):
-        mhl_ok = os.path.isfile(self.mhl_path_edit.text())
+        t = self.mhl_path_edit.text()
+        if t.lower().endswith('.mhl'):
+            mhl_ok = os.path.isfile(t)
+        elif os.path.isdir(t) and os.path.basename(os.path.normpath(t)) == '.ascmhl':
+            mhl_ok = True
+            # require at least one generation file inside for early feedback
+            try:
+                mhl_ok = any(f.lower().endswith('.ascmhl') for f in os.listdir(t))
+            except OSError:
+                mhl_ok = False
+        else:
+            mhl_ok = False
         dir_ok = os.path.isdir(self.target_dir_edit.text())
         self.add_button.setEnabled(mhl_ok and dir_ok)
     def add_job(self):

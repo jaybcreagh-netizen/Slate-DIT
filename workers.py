@@ -35,6 +35,7 @@ class TransferCancelled(Exception): pass
 # --- ScanWorker, EjectWorker, PostProcessWorker are unchanged ---
 class ScanWorker(QThread):
     scan_finished = Signal(dict)
+    scan_progress = Signal(int, float, str)
     def __init__(self, job_params, parent=None):
         super().__init__(parent)
         self.job_params = job_params
@@ -44,7 +45,10 @@ class ScanWorker(QThread):
         all_source_files = {}
         total_size = 0
         resolved_dests = {}
+        file_count = 0
+        last_emit = 0.0
         for source_path in sources:
+            source_name = os.path.basename(source_path.rstrip(os.sep)) or source_path
             for root, _, files in os.walk(source_path):
                 for file in files:
                     full_path = os.path.join(root, file)
@@ -53,6 +57,11 @@ class ScanWorker(QThread):
                         total_size += os.path.getsize(full_path)
                     except FileNotFoundError:
                         continue
+                    file_count += 1
+                    now = time.monotonic()
+                    if now - last_emit >= 0.2:
+                        last_emit = now
+                        self.scan_progress.emit(file_count, float(total_size), source_name)
                     resolved_dests[full_path] = []
                     relative_path = os.path.relpath(full_path, source_path)
                     for dest_root in destinations:
@@ -490,6 +499,58 @@ class TransferWorker(QThread):
 # --- END REFACTOR ---
 
 # ... (MHLVerifyWorker and ReportWorker are unchanged)
+def _parse_ascmhl_dir(ascmhl_dir):
+    generations = sorted(f for f in os.listdir(ascmhl_dir) if f.lower().endswith('.ascmhl'))
+    if not generations:
+        raise ValueError(f"No generation files found in {ascmhl_dir}")
+    latest = generations[-1]
+    tree = ET.parse(os.path.join(ascmhl_dir, latest))
+    root = tree.getroot()
+    def local(tag): return tag.split('}')[-1]
+    HASH_CHILD_PRIORITY = ('xxh64', 'xxhash64', 'md5', 'sha1', 'c4id')
+    entries = []
+    for elem in root.iter():
+        if local(elem.tag) != 'hash':
+            continue
+        children = {}
+        for child in elem:
+            children.setdefault(local(child.tag), child)
+        path_el = children.get('path')
+        if path_el is None or not (path_el.text or '').strip():
+            file_fallback = children.get('file')
+            if file_fallback is not None and (file_fallback.text or '').strip():
+                path_el = file_fallback
+        size_el = children.get('size')
+        hash_val, hash_type = None, None
+        for name in HASH_CHILD_PRIORITY:
+            el = children.get(name)
+            if el is not None and (el.text or '').strip():
+                hash_val, hash_type = el.text.strip(), 'xxhash64' if name in ('xxh64', 'xxhash64') else name
+                break
+        if hash_val is None:
+            for attr, val in elem.attrib.items():
+                a = attr.split('}')[-1].lower()
+                if val and any(k in a for k in ('xxh64', 'hash')) and a not in ('hashformat', 'hashstandard'):
+                    hash_val = val.strip()
+                    hash_type = 'xxhash64' if 'xxh' in a else (a if a in ('md5', 'sha1') else 'xxhash64')
+                    break
+        if hash_val is None:
+            generic_hash_el = children.get('hash')
+            if generic_hash_el is not None and (generic_hash_el.text or '').strip():
+                hash_val = generic_hash_el.text.strip()
+                fmt = ''
+                for attr, val in root.attrib.items():
+                    if attr.split('}')[-1].lower() == 'hashformat':
+                        fmt = (val or '').strip().lower()
+                        break
+                hash_type = 'xxhash64' if fmt in ('', 'xxh64', 'xxhash64') else fmt
+        if path_el is not None and (path_el.text or '').strip() and hash_val and size_el is not None and (size_el.text or '').strip():
+            entries.append((path_el.text.strip(), hash_val, hash_type, int(float(size_el.text))))
+    if not entries:
+        raise ValueError(f"No hash entries found in ASC MHL generation file: {latest}")
+    return latest, entries
+
+
 class MHLVerifyWorker(QThread):
     progress = Signal(int, str, float, int)
     file_progress = Signal(int, str, str, float)
@@ -503,14 +564,22 @@ class MHLVerifyWorker(QThread):
         self.CHUNK_SIZE = 8 * 1024 * 1024
     def run(self):
         mhl_file_path = self.job['mhl_file']
-        target_dir = self.job['target_dir']
         report_data = {'job_id': self.job['id'], 'start_time': datetime.now(),
-                       'mhl_file': mhl_file_path, 'target_dir': target_dir,
+                       'mhl_file': mhl_file_path, 'target_dir': self.job['target_dir'],
                        'files': [], 'status': 'Completed', 'errors': [],
                        'verified_count': 0, 'failed_count': 0, 'missing_count': 0}
+        target_dir = report_data['target_dir']
         try:
-            self.progress.emit(-1, "Parsing MHL file...", 0.0, -1)
-            files_to_verify = self._parse_mhl(mhl_file_path)
+            if os.path.isdir(mhl_file_path):
+                self.progress.emit(-1, "Parsing ASC MHL generations...", 0.0, -1)
+                report_data['ascmhl'] = True
+                target_dir = self.job.target_dir or os.path.dirname(os.path.abspath(mhl_file_path))
+                generation_file, files_to_verify = _parse_ascmhl_dir(mhl_file_path)
+                report_data['generation_file'] = generation_file
+                report_data['target_dir'] = target_dir
+            else:
+                self.progress.emit(-1, "Parsing MHL file...", 0.0, -1)
+                files_to_verify = self._parse_mhl(mhl_file_path)
             total_files = len(files_to_verify)
             for i, file_info in enumerate(files_to_verify):
                 while self.is_paused:

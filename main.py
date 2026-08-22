@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QComboBox, QProgressBar, QMessageBox, QMenu, QInputDialog,
     QFileDialog, QTextEdit, QStatusBar, QToolBar, QSizePolicy, QSplitter
 )
-from PySide6.QtCore import QTimer, QPoint, QUrl, Qt, QFile
+from PySide6.QtCore import QPoint, QUrl, Qt, QFile
 from PySide6.QtGui import QAction, QKeyEvent
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 
@@ -24,13 +24,13 @@ import resources_rc
 
 from app_logger import get_logger
 from config import APP_NAME, PROJECTS_BASE_DIR, get_resource_path
-from utils import get_icon, format_eta
+from utils import get_icon, format_eta, format_bytes
 from preset_manager import save_preset
 from ui_components import (
     ProjectManagerDialog, SettingsDialog, MetadataDialog, DropFrame, MHLVerifyDialog, JobListItem, ToggleSwitch,
     OffloadPresetDialog
 )
-from workers import EjectWorker
+from services import DriveMonitorService, EjectService
 from camera_detect import CameraDetectWorker
 from job_manager import JobManager
 from report_manager import ReportManager
@@ -83,8 +83,9 @@ class MainWindow(QMainWindow):
         self.naming_preset = {}
         self.global_settings = {}
 
-        self.eject_worker = None
-        self._pending_ejects = []
+        self.drive_monitor = DriveMonitorService(self)
+        self.eject_service = EjectService(self)
+        self.eject_service.ejection_finished.connect(self._on_ejection_finished)
         self.camera_detect_worker = None
         self.job_item_map = {}
         self.job_manager = JobManager(self)
@@ -208,8 +209,8 @@ class MainWindow(QMainWindow):
 
         self.setStatusBar(QStatusBar(self))
         self.statusBar().hide()
-        self.source_frame.path_list.eject_requested.connect(self.on_eject_requested)
-        self.dest_frame.path_list.eject_requested.connect(self.on_eject_requested)
+        self.source_frame.path_list.eject_requested.connect(self.eject_service.request_eject)
+        self.dest_frame.path_list.eject_requested.connect(self.eject_service.request_eject)
         self.source_frame.path_list.path_added.connect(self.on_source_added)
         self.dest_frame.path_list.role_changed.connect(self.on_destination_role_changed)
 
@@ -277,6 +278,15 @@ class MainWindow(QMainWindow):
         self.statusBar().show()
         self.statusBar().showMessage(message, timeout)
 
+    def on_scan_progress(self, file_count, total_size, source_name):
+        self.show_status_message(
+            f"Scanning {source_name}: {file_count:,} files ({format_bytes(total_size)})", 0
+        )
+
+    def clear_scan_status(self):
+        if not self.job_manager.is_running:
+            self.clear_status_message()
+
     def clear_status_message(self):
         self.statusBar().clearMessage()
         self.statusBar().hide()
@@ -325,9 +335,9 @@ class MainWindow(QMainWindow):
         self.save_template_action.setEnabled(False)
 
     def _setup_drive_monitor(self):
-        self.drive_monitor_timer = QTimer(self)
-        self.drive_monitor_timer.setInterval(3000)
-        self.drive_monitor_timer.timeout.connect(self.check_drives)
+        self.drive_monitor.drives_added.connect(self._on_drives_added)
+        self.drive_monitor.drives_removed.connect(self._on_drives_removed)
+        self.drive_monitor.error.connect(get_logger().error)
     
     def _connect_manager_signals(self):
         self.job_manager.job_list_changed.connect(self.update_job_list)
@@ -397,27 +407,11 @@ class MainWindow(QMainWindow):
         if self.player.source().isValid():
             self.player.play()
     
-    def on_eject_requested(self, path):
-        self._pending_ejects.append(path)
-        self._start_next_eject()
-
-    def _start_next_eject(self):
-        if self.eject_worker and self.eject_worker.isRunning():
-            return
-        if not self._pending_ejects:
-            return
-        path = self._pending_ejects.pop(0)
-        self.eject_worker = EjectWorker(path)
-        self.eject_worker.ejection_finished.connect(self.on_ejection_finished)
-        self.eject_worker.start()
-
-    def on_ejection_finished(self, path, success):
+    def _on_ejection_finished(self, path, success):
         if success:
             QMessageBox.information(self, "Ejection Succeeded", f"Successfully ejected '{os.path.basename(path)}'.")
         else:
             QMessageBox.warning(self, "Ejection Failed", f"Failed to eject '{os.path.basename(path)}'. It may be in use by another application.")
-        self.eject_worker = None
-        self._start_next_eject()
 
     def keyPressEvent(self, event: QKeyEvent):
         if self.job_manager.is_running:
@@ -505,26 +499,19 @@ class MainWindow(QMainWindow):
             existing['camera'] = label
             self.source_metadata[path] = existing
 
-    def check_drives(self):
-        try:
-            current_drives = set(p.mountpoint for p in psutil.disk_partitions())
-        except Exception as e:
-            get_logger().error(f"Error getting disk partitions: {e}")
-            return
-        new_drives, removed_drives = current_drives - self.mounted_drives, self.mounted_drives - current_drives
-        if new_drives:
-            for drive in new_drives:
-                reply = QMessageBox.question(self, "New Drive Detected", f"New drive '{drive}' detected. Add it as a source?", QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
-                if reply == QMessageBox.Yes:
-                    self.source_frame.path_list.add_path(drive)
-        if removed_drives:
-            all_paths = self.source_frame.path_list.get_all_paths() + self.dest_frame.path_list.get_all_paths()
-            for drive in removed_drives:
-                for path in all_paths:
-                    if path == drive or path.startswith(drive.rstrip(os.sep) + os.sep):
-                        self.source_frame.path_list.remove_path(path)
-                        self.dest_frame.path_list.remove_path(path)
-        self.mounted_drives = current_drives
+    def _on_drives_added(self, new_drives):
+        for drive in new_drives:
+            reply = QMessageBox.question(self, "New Drive Detected", f"New drive '{drive}' detected. Add it as a source?", QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+            if reply == QMessageBox.Yes:
+                self.source_frame.path_list.add_path(drive)
+
+    def _on_drives_removed(self, removed_drives):
+        all_paths = self.source_frame.path_list.get_all_paths() + self.dest_frame.path_list.get_all_paths()
+        for drive in removed_drives:
+            for path in all_paths:
+                if path == drive or path.startswith(drive.rstrip(os.sep) + os.sep):
+                    self.source_frame.path_list.remove_path(path)
+                    self.dest_frame.path_list.remove_path(path)
 
     def new_project(self):
         if self.project_path:
@@ -568,8 +555,7 @@ class MainWindow(QMainWindow):
         self._set_controls_enabled(True)
         self._add_to_recent_projects(path)
         try:
-            self.mounted_drives = {p.mountpoint for p in psutil.disk_partitions()}
-            self.drive_monitor_timer.start()
+            self.drive_monitor.start(initial_mounts={p.mountpoint for p in psutil.disk_partitions()})
         except Exception as e:
             get_logger().error(f"Could not start drive monitor: {e}")
         self.show()
@@ -763,7 +749,7 @@ class MainWindow(QMainWindow):
         reply = QMessageBox.question(self, "Eject Sources?", f"The following sources were verified successfully and can be ejected. Eject them now?\n\n{source_names}", QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
         if reply == QMessageBox.Yes:
             for path in sources:
-                self.on_eject_requested(path)
+                self.eject_service.request_eject(path)
 
     def show_mhl_verify_report(self, report_data):
         msg_box = QMessageBox(self)
