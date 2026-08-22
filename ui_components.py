@@ -11,10 +11,15 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QFrame,
     QListWidget, QListWidgetItem, QFileDialog, QDialog, QLineEdit,
     QMenu, QMessageBox, QTextEdit, QFormLayout, QGroupBox,
-    QTabWidget, QSpinBox, QGraphicsOpacityEffect, QSizePolicy
+    QTabWidget, QSpinBox, QGraphicsOpacityEffect, QSizePolicy,
+    QInputDialog
 )
 
+from app_logger import get_logger
 from utils import get_icon, get_icon_for_path, format_bytes, resolve_path_template
+import preset_manager
+
+DESTINATION_ROLES = ("Primary", "Secondary", "Tertiary")
 
 class ToggleSwitch(QWidget):
     toggled = Signal(bool)
@@ -228,9 +233,9 @@ class JobListItem(QWidget):
         elided_text = fm.elidedText(item_text, Qt.ElideRight, self.job_label.width())
         self.job_label.setText(elided_text)
         self.setToolTip(tooltip_text)
-        colors = {"Processed": "#4CAF50", "Completed": "#4CAF50", "Post-processing": "#9C27B0", "Running": "#00BCD4", "Cancelled": "#FF9800", "Queued": "gray", "Completed with errors": "#FF9800"}
+        colors = {"Completed with errors": "#FF9800", "Processed": "#4CAF50", "Completed": "#4CAF50", "Post-processing": "#9C27B0", "Running": "#00BCD4", "Cancelled": "#FF9800", "Queued": "gray"}
         icon_color = next((colors[s] for s in colors if s in status), "#F44336")
-        icons = { "Processed": ("checkmark.seal.fill", "fa5s.check-double"), "Post-processing": ("film.fill", "fa5s.film"), "Completed": ("checkmark.circle.fill", "fa5s.check-circle"), "Running": ("gearshape.2.fill", "fa5s.cogs"), "Cancelled": ("xmark.octagon.fill", "fa5s.ban"), "Queued": ("clock.fill", "fa5s.clock"), "Completed with errors": ("exclamationmark.triangle.fill", "fa5s.exclamation-triangle")}
+        icons = {"Completed with errors": ("exclamationmark.triangle.fill", "fa5s.exclamation-triangle"), "Processed": ("checkmark.seal.fill", "fa5s.check-double"), "Post-processing": ("film.fill", "fa5s.film"), "Completed": ("checkmark.circle.fill", "fa5s.check-circle"), "Running": ("gearshape.2.fill", "fa5s.cogs"), "Cancelled": ("xmark.octagon.fill", "fa5s.ban"), "Queued": ("clock.fill", "fa5s.clock")}
         sfs_name, fa_name = icons.get(next((s for s in icons if s in status), "default"), ("exclamationmark.triangle.fill", "fa5s.exclamation-circle"))
         icon = get_icon(sfs_name, fa_name, color=icon_color)
         self.status_icon.setPixmap(icon.pixmap(QSize(18, 18)))
@@ -243,9 +248,15 @@ class JobListItem(QWidget):
 
 class PathListItem(QWidget):
     remove_clicked = Signal(str)
-    def __init__(self, path, parent=None):
+    ROLE_BADGE_STYLES = {
+        "Primary": ("PRIMARY", "color: #ffffff; background-color: #0a84ff;"),
+        "Secondary": ("SECONDARY", "color: #30d158; background-color: #1c3a2a;"),
+        "Tertiary": ("TERTIARY", "color: #ff9f0a; background-color: #3a2c14;"),
+    }
+    def __init__(self, path, parent=None, role=None):
         super().__init__(parent)
         self.path = path
+        self.role = role
         layout = QHBoxLayout(self)
         layout.setContentsMargins(5, 5, 5, 5)
         self.icon_label = QLabel()
@@ -276,7 +287,7 @@ class PathListItem(QWidget):
                 self.space_label.setStyleSheet("color: #888;")
                 text_layout.addWidget(self.space_label)
             except Exception as e:
-                print(f"Could not get disk usage for {path}: {e}")
+                get_logger().warning(f"Could not get disk usage for {path}: {e}")
         self.remove_button = QPushButton(get_icon("xmark.circle.fill", "fa5s.times", color="gray"), "")
         self.remove_button.setFlat(True)
         self.remove_button.setFixedSize(24, 24)
@@ -284,8 +295,23 @@ class PathListItem(QWidget):
         self.remove_button.clicked.connect(lambda: self.remove_clicked.emit(self.path))
         layout.addWidget(self.icon_label)
         layout.addLayout(text_layout)
+        self.role_label = QLabel()
+        self.role_label.hide()
+        layout.addWidget(self.role_label)
         layout.addStretch()
         layout.addWidget(self.remove_button)
+        if role:
+            self.set_role(role)
+    def set_role(self, role):
+        self.role = role
+        style_info = self.ROLE_BADGE_STYLES.get(role) if role else None
+        if not style_info:
+            self.role_label.hide()
+            return
+        text, style = style_info
+        self.role_label.setText(text)
+        self.role_label.setStyleSheet(f"{style} border-radius: 4px; padding: 1px 6px; font-size: 9px; font-weight: bold;")
+        self.role_label.show()
     def resizeEvent(self, event):
         super().resizeEvent(event)
         fm_path = self.path_label.fontMetrics()
@@ -299,18 +325,32 @@ class PathListItem(QWidget):
 class PathListWidget(QListWidget):
     metadata_requested = Signal(str)
     eject_requested = Signal(str)
+    role_changed = Signal(str, str)  # (path, role)
+    path_added = Signal(str)
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.roles = {}
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self.show_context_menu)
-    def add_path(self, path):
+    def _resolve_role(self, path, role):
+        if role in DESTINATION_ROLES:
+            return role
+        existing = self.roles.get(path)
+        if existing in DESTINATION_ROLES:
+            return existing
+        return "Primary" if self.count() == 0 else "Secondary"
+    def add_path(self, path, role=None):
         if self.path_exists(path):
             return
+        resolved_role = self._resolve_role(path, role)
+        self.roles[path] = resolved_role
         item = QListWidgetItem(self)
-        widget = PathListItem(path)
+        widget = PathListItem(path, role=resolved_role)
         self.addItem(item)
         self.setItemWidget(item, widget)
+        self.path_added.emit(path)
     def remove_path(self, path_to_remove):
+        self.roles.pop(path_to_remove, None)
         for i in range(self.count()):
             item = self.item(i)
             widget = self.itemWidget(item)
@@ -319,6 +359,24 @@ class PathListWidget(QListWidget):
                 break
     def path_exists(self, path_to_check): return path_to_check in self.get_all_paths()
     def get_all_paths(self): return [self.itemWidget(self.item(i)).path for i in range(self.count()) if self.itemWidget(self.item(i))]
+    def get_roles(self):
+        paths = self.get_all_paths()
+        return {p: self.roles.get(p, "Secondary") for p in paths}
+    def set_roles(self, roles):
+        if not roles:
+            return
+        self.roles = dict(roles)
+        for i in range(self.count()):
+            widget = self.itemWidget(self.item(i))
+            if widget and hasattr(widget, 'set_role'):
+                widget.set_role(self.roles.get(widget.path))
+    def _apply_role(self, path, role):
+        self.roles[path] = role
+        for i in range(self.count()):
+            w = self.itemWidget(self.item(i))
+            if w and w.path == path and hasattr(w, 'set_role'):
+                w.set_role(role)
+        self.role_changed.emit(path, role)
     def show_context_menu(self, pos):
         item = self.itemAt(pos)
         if not item:
@@ -346,6 +404,12 @@ class PathListWidget(QListWidget):
         metadata_action = QAction("Add/Edit Metadata...", self)
         metadata_action.triggered.connect(lambda: self.metadata_requested.emit(path))
         menu.addAction(metadata_action)
+        role_menu = QMenu("Destination Role", menu)
+        for role in DESTINATION_ROLES:
+            act = QAction(role + ("  ✓" if self.roles.get(path) == role else ""), role_menu)
+            act.triggered.connect(lambda checked=False, p=path, r=role: self._apply_role(p, r))
+            role_menu.addAction(act)
+        menu.addMenu(role_menu)
         remove_action = QAction("Remove From List", self)
         remove_action.triggered.connect(lambda: self.remove_path(path))
         menu.addAction(remove_action)
@@ -359,20 +423,23 @@ class PathListWidget(QListWidget):
             else:
                 subprocess.run(["xdg-open", path])
         except Exception as e:
-            print(f"Error opening path {path}: {e}")
+            get_logger().warning(f"Error opening path {path}: {e}")
 
 class AnimatedPathListWidget(PathListWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
-    def add_path(self, path):
+    def add_path(self, path, role=None):
         if self.path_exists(path):
             return
+        resolved_role = self._resolve_role(path, role)
+        self.roles[path] = resolved_role
         item = QListWidgetItem(self)
-        widget = PathListItem(path)
+        widget = PathListItem(path, role=resolved_role)
         widget.remove_clicked.connect(self.remove_path_animated)
         item.setSizeHint(widget.sizeHint())
         self.addItem(item)
         self.setItemWidget(item, widget)
+        self.path_added.emit(path)
         effect = QGraphicsOpacityEffect(widget)
         widget.setGraphicsEffect(effect)
         self.anim_in = QPropertyAnimation(effect, b"opacity")
@@ -382,6 +449,7 @@ class AnimatedPathListWidget(PathListWidget):
         self.anim_in.setEasingCurve(QEasingCurve.InOutQuad)
         self.anim_in.start(QPropertyAnimation.DeleteWhenStopped)
     def remove_path(self, path_to_remove):
+        self.roles.pop(path_to_remove, None)
         for i in range(self.count()):
             item = self.item(i)
             widget = self.itemWidget(item)
@@ -728,3 +796,91 @@ class MetadataDialog(QDialog):
         layout.addRow(button_box)
     def get_data(self):
         return {"camera": self.camera_input.text(), "lens": self.lens_input.text(), "notes": self.notes_input.toPlainText()}
+
+class OffloadPresetDialog(QDialog):
+    preset_applied = Signal(dict)
+    def __init__(self, collect_callback, parent=None):
+        super().__init__(parent)
+        self.collect_callback = collect_callback
+        self.setWindowTitle("Offload Presets")
+        self.setMinimumWidth(420)
+        self.setModal(True)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("<h2>Offload Presets</h2>"))
+        self.preset_list = QListWidget()
+        self.preset_list.itemDoubleClicked.connect(self.apply_preset)
+        self.preset_list.itemSelectionChanged.connect(self._update_button_states)
+        layout.addWidget(self.preset_list)
+        buttons_layout = QHBoxLayout()
+        self.save_button = QPushButton("Save Current...")
+        self.save_button.setObjectName("ToolbarButton")
+        self.save_button.clicked.connect(self.save_current)
+        self.apply_button = QPushButton("Apply")
+        self.apply_button.setObjectName("PrimaryButton")
+        self.apply_button.setDefault(True)
+        self.apply_button.clicked.connect(self.apply_preset)
+        self.delete_button = QPushButton("Delete")
+        self.delete_button.setObjectName("ToolbarButton")
+        self.delete_button.clicked.connect(self.delete_selected)
+        close_button = QPushButton("Close")
+        close_button.setObjectName("ToolbarButton")
+        close_button.clicked.connect(self.reject)
+        buttons_layout.addWidget(self.save_button)
+        buttons_layout.addStretch()
+        buttons_layout.addWidget(self.apply_button)
+        buttons_layout.addWidget(self.delete_button)
+        buttons_layout.addWidget(close_button)
+        layout.addLayout(buttons_layout)
+        self.refresh_presets()
+    def refresh_presets(self):
+        self.preset_list.clear()
+        presets = preset_manager.list_presets()
+        if not presets:
+            placeholder = QListWidgetItem("No presets yet — save your current setup")
+            placeholder.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.preset_list.addItem(placeholder)
+        else:
+            self.preset_list.addItems(presets)
+            self.preset_list.setCurrentRow(0)
+        self._update_button_states()
+    def _update_button_states(self):
+        has_selection = bool(self.preset_list.selectedItems())
+        self.apply_button.setEnabled(has_selection)
+        self.delete_button.setEnabled(has_selection)
+    def save_current(self):
+        name, ok = QInputDialog.getText(self, "Save Offload Preset", "Preset name:")
+        if not ok:
+            return
+        name = name.strip()
+        if not name:
+            QMessageBox.warning(self, "Invalid Name", "Please enter a preset name.")
+            return
+        try:
+            saved_name = preset_manager.save_preset(name, self.collect_callback())
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Could not save preset: {e}")
+            return
+        self.refresh_presets()
+        matches = self.preset_list.findItems(saved_name, Qt.MatchExactly)
+        if matches:
+            self.preset_list.setCurrentItem(matches[0])
+    def apply_preset(self, *args):
+        selected = self.preset_list.currentItem()
+        if not selected or not (selected.flags() & Qt.ItemIsSelectable):
+            return
+        try:
+            data = preset_manager.load_preset(selected.text())
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Could not load preset: {e}")
+            return
+        data["name"] = selected.text()
+        self.preset_applied.emit(data)
+        self.accept()
+    def delete_selected(self):
+        selected = self.preset_list.currentItem()
+        if not selected:
+            return
+        reply = QMessageBox.question(self, "Delete Preset", f"Delete preset '{selected.text()}'?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if reply == QMessageBox.Yes:
+            preset_manager.delete_preset(selected.text())
+            self.refresh_presets()

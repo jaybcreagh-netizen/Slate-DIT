@@ -9,6 +9,7 @@ import xxhash
 import hashlib
 from xml.etree import ElementTree as ET
 from datetime import datetime
+from fractions import Fraction
 
 import cv2
 import psutil
@@ -18,8 +19,18 @@ from PySide6.QtCore import QThread, Signal
 from PIL import Image as PILImage
 import rawpy
 
+from app_logger import get_logger
+from app_models import Job
 from config import FFMPEG_PATH, FFPROBE_PATH
 from utils import check_command, resolve_path_template
+import db
+
+
+def is_video_file(file_path):
+    return any(file_path.lower().endswith(ext) for ext in ['.mov', '.mp4', '.mxf', '.avi', '.r3d', '.braw'])
+
+
+class TransferCancelled(Exception): pass
 
 # --- ScanWorker, EjectWorker, PostProcessWorker are unchanged ---
 class ScanWorker(QThread):
@@ -100,18 +111,18 @@ class PostProcessWorker(QThread):
     job_processed = Signal(str)
     def __init__(self, job, project_path, parent=None):
         super().__init__(parent)
-        self.job = job
+        self.job = Job.coerce(job)
         self.project_path = project_path
         self._ffprobe_available = check_command(FFPROBE_PATH)
         self._ffmpeg_available = check_command(FFMPEG_PATH)
     def run(self):
-        if not self.job or 'report' not in self.job or 'files' not in self.job['report']:
+        if not self.job or not self.job.report or 'files' not in self.job.report:
             if self.job:
-                self.job_processed.emit(self.job.get('id', ''))
+                self.job_processed.emit(self.job.id)
             return
-        files_to_process = self.job['report']['files']
+        files_to_process = self.job.report['files']
         total_files = len(files_to_process)
-        job_id = self.job['id']
+        job_id = self.job.id
         for i, file_info in enumerate(files_to_process):
             self.progress.emit(i + 1, total_files, os.path.basename(file_info['source']))
             updates = {}
@@ -128,7 +139,7 @@ class PostProcessWorker(QThread):
                 self.file_processed.emit(job_id, file_info['source'], updates)
         self.job_processed.emit(job_id)
     def _is_video_file(self, file_path):
-        return any(file_path.lower().endswith(ext) for ext in ['.mov', '.mp4', '.mxf', '.avi', '.r3d', '.braw'])
+        return is_video_file(file_path)
     def _is_image_file(self, file_path):
         return any(file_path.lower().endswith(ext) for ext in ['.jpg', '.jpeg', '.tif', '.tiff', '.png', '.dng', '.cr2', '.cr3', '.nef', '.arw', '.rw2'])
     def _get_video_metadata(self, file_path):
@@ -139,10 +150,14 @@ class PostProcessWorker(QThread):
             metadata = json.loads(result.stdout)
             video_stream = next((s for s in metadata.get('streams', []) if s.get('codec_type') == 'video'), None)
             if not video_stream: return {}
+            try:
+                fps_value = float(Fraction(video_stream.get('r_frame_rate', '0/1')))
+            except (ValueError, ZeroDivisionError):
+                fps_value = 0.0
             return {"format": metadata.get('format', {}).get('format_long_name', 'N/A'),
                     "codec": video_stream.get('codec_long_name', 'N/A'),
                     "resolution": f"{video_stream.get('width')}x{video_stream.get('height')}",
-                    "fps": eval(video_stream.get('r_frame_rate', '0/1')),
+                    "fps": fps_value,
                     "duration": f"{float(video_stream.get('duration', 0)):.2f}s"}
         except Exception: return {}
     def _create_video_thumbnail_robust(self, video_path, thumb_size=(160, 90)):
@@ -188,7 +203,7 @@ class PostProcessWorker(QThread):
             img.save(thumb_path, 'JPEG', quality=85)
             return thumb_path
         except Exception as e:
-            print(f"Could not create thumbnail for {image_path}: {e}")
+            get_logger().warning(f"Could not create thumbnail for {image_path}: {e}")
             return None
     def _get_thumb_path(self, file_path):
         temp_dir = os.path.join(self.project_path, ".dit_project", "thumbnails")
@@ -204,42 +219,103 @@ class TransferWorker(QThread):
     error = Signal(str, str)
     def __init__(self, job, project_path, parent=None):
         super().__init__(parent)
-        self.job = job; self.project_path = project_path
+        self.job = Job.coerce(job); self.project_path = project_path
         self.is_paused = False; self.is_cancelled = False
         self.CHUNK_SIZE = 4 * 1024 * 1024
         
     def run(self):
-        checksum_method = self.job['checksum_method']
-        verification_mode = self.job.get("verification_mode", "full")
+        checksum_method = self.job.checksum_method
+        verification_mode = self.job.verification_mode
         report_data = {
-            'job_id': self.job['id'], 'start_time': datetime.now(), 
-            'sources': self.job['sources'], 'destinations': self.job['destinations'],
+            'job_id': self.job.id, 'start_time': datetime.now(), 
+            'sources': self.job.sources, 'destinations': self.job.destinations,
             'checksum_method': checksum_method, 'files': [],
-            'status': 'Completed', 'total_size': self.job['report']['total_size'], 'errors': []
+            'status': 'Completed', 'total_size': self.job.report['total_size'], 'errors': []
         }
         
         total_bytes_processed_in_job = 0
         job_start_time = time.monotonic()
 
-        for source_file_path in self.job['resolved_dests']:
-            # --- Main control loop for each file ---
-            while self.is_paused:
-                if self.is_cancelled: break
-                time.sleep(0.5)
-            if self.is_cancelled:
-                report_data['status'] = 'Cancelled'
-                self.job_finished.emit(report_data)
-                return
+        destination_roles = self.job.destination_roles or {}
 
-            base_source_path = next((sp for sp in self.job['sources'] if source_file_path.startswith(sp)), None)
+        def _role_for(path):
+            best = ''
+            best_len = -1
+            for root, role in destination_roles.items():
+                base = root.rstrip(os.sep)
+                if path == base or path.startswith(base + os.sep):
+                    if len(base) > best_len:
+                        best_len = len(base)
+                        best = role
+            return best
+
+        for source_file_path in self.job.resolved_dests:
+            # --- Main control loop for each file ---
+            base_source_path = None
+            for sp in sorted(self.job.sources, key=len, reverse=True):
+                if source_file_path == sp or source_file_path.startswith(sp.rstrip(os.sep) + os.sep):
+                    base_source_path = sp
+                    break
             file_info = {
-                'source': source_file_path, 'destinations': [], 'status': 'Failed', 
-                'checksum': '', 'custom_metadata': self.job['metadata'].get(base_source_path, {})
+                'source': source_file_path, 'destinations': [], 'status': 'Failed',
+                'checksum': '', 'custom_metadata': self.job.metadata.get(base_source_path, {})
             }
+            dests_to_write = []
 
             try:
+                while self.is_paused:
+                    time.sleep(0.5)
+                if self.is_cancelled:
+                    raise TransferCancelled()
+
                 file_size = os.path.getsize(source_file_path)
                 file_info['size'] = file_size
+                dest_paths = self.job['resolved_dests'][source_file_path]
+
+                if self.job.get('skip_existing') and all(os.path.exists(d) and os.path.getsize(d) == file_size for d in dest_paths):
+                    file_info['status'] = 'Skipped (exists)'
+                    for d in dest_paths:
+                        file_info['destinations'].append({'path': d, 'verified': False, 'status': 'Skipped (exists)', 'role': _role_for(d)})
+                    report_data['files'].append(file_info)
+                    total_bytes_processed_in_job += file_size
+                    elapsed_time = time.monotonic() - job_start_time
+                    speed_mbps = (total_bytes_processed_in_job / (1024*1024)) / elapsed_time if elapsed_time > 0 else 0
+                    bytes_remaining = report_data['total_size'] - total_bytes_processed_in_job
+                    eta_seconds = bytes_remaining / (speed_mbps * 1024 * 1024) if speed_mbps > 0 else -1
+                    self.progress.emit(self.job['id'], total_bytes_processed_in_job, speed_mbps, int(eta_seconds))
+                    continue
+
+                conflicting_dest = None
+                for dest_path in dest_paths:
+                    if not os.path.exists(dest_path) or os.path.getsize(dest_path) == file_size:
+                        continue
+                    if self.job.get('resume_partial'):
+                        try:
+                            os.remove(dest_path)
+                        except OSError:
+                            pass
+                    else:
+                        conflicting_dest = dest_path
+                        break
+                if conflicting_dest is not None:
+                    file_info['status'] = f'Error: conflicting existing file: {os.path.basename(conflicting_dest)}'
+                    report_data['files'].append(file_info)
+                    error_str = f"Conflicting existing file at destination: {conflicting_dest}"
+                    report_data['errors'].append(error_str)
+                    self.error.emit(error_str, self.job['id'])
+                    total_bytes_processed_in_job += file_size
+                    elapsed_time = time.monotonic() - job_start_time
+                    speed_mbps = (total_bytes_processed_in_job / (1024*1024)) / elapsed_time if elapsed_time > 0 else 0
+                    bytes_remaining = report_data['total_size'] - total_bytes_processed_in_job
+                    eta_seconds = bytes_remaining / (speed_mbps * 1024 * 1024) if speed_mbps > 0 else -1
+                    self.progress.emit(self.job['id'], total_bytes_processed_in_job, speed_mbps, int(eta_seconds))
+                    continue
+
+                if self.job.get('skip_existing'):
+                    already_complete = [d for d in dest_paths if os.path.exists(d) and os.path.getsize(d) == file_size]
+                else:
+                    already_complete = []
+                dests_to_write = [d for d in dest_paths if d not in already_complete]
 
                 # --- Core Logic Change ---
                 source_hash = None
@@ -247,21 +323,26 @@ class TransferWorker(QThread):
                 if verification_mode == "full":
                     self.file_progress.emit(0, "Copying & Hashing...", source_file_path, 0.0)
                     hasher = xxhash.xxh64() if checksum_method == "xxHash (Fast)" else hashlib.md5()
-                    
+
                     # This single call now does the copy and calculates the source hash simultaneously
-                    self._copy_and_hash_file(source_file_path, self.job['resolved_dests'][source_file_path], hasher)
+                    self._copy_and_hash_file(source_file_path, dests_to_write, hasher)
                     source_hash = hasher.hexdigest()
+                    try:
+                        db.cache_put_hash(source_file_path, os.path.getsize(source_file_path), os.path.getmtime(source_file_path), 'xxhash64' if checksum_method == 'xxHash (Fast)' else 'md5', source_hash)
+                    except Exception:
+                        pass
                     file_info['checksum'] = source_hash
                 else:
                     # If not verifying by hash, just do a simple copy.
                     self.file_progress.emit(0, "Copying...", source_file_path, 0.0)
-                    for dest_path in self.job['resolved_dests'][source_file_path]:
+                    for dest_path in dests_to_write:
                         self._copy_and_hash_file(source_file_path, [dest_path], None) # Pass None for hasher
-                
+
                 # --- Verification Logic (Largely Unchanged) ---
                 verified_all_dests = True
-                for dest_path in self.job['resolved_dests'][source_file_path]:
+                for dest_path in dests_to_write:
                     dest_info = {'path': dest_path, 'verified': False}
+                    dest_info['role'] = _role_for(dest_path)
                     if not os.path.exists(dest_path) or file_size != os.path.getsize(dest_path):
                         verified_all_dests = False
                         dest_info['status'] = "Size Mismatch or Missing"
@@ -280,12 +361,27 @@ class TransferWorker(QThread):
                             dest_info['status'] = "Verification FAILED"
                     file_info['destinations'].append(dest_info)
 
+                for d in already_complete:
+                    file_info['destinations'].append({'path': d, 'verified': False, 'status': 'Skipped (exists)', 'role': _role_for(d)})
+
                 if verified_all_dests:
                     file_info['status'] = 'Verified'
                 report_data['files'].append(file_info)
 
+            except TransferCancelled:
+                for dest_path in dests_to_write:
+                    try:
+                        if os.path.exists(dest_path): os.remove(dest_path)
+                    except OSError: pass
+                report_data['status'] = 'Cancelled'
+                self.job_finished.emit(report_data)
+                return
             except Exception as e:
                 error_str = f"Error processing {os.path.basename(source_file_path)}: {e}"
+                for dest_path in dests_to_write:
+                    try:
+                        if os.path.exists(dest_path): os.remove(dest_path)
+                    except OSError: pass
                 file_info['status'] = f'Error: {e}'; report_data['files'].append(file_info)
                 report_data['errors'].append(error_str)
                 self.error.emit(error_str, self.job['id'])
@@ -299,6 +395,8 @@ class TransferWorker(QThread):
 
         if report_data['errors']:
             report_data['status'] = 'Completed with errors'
+        if not report_data['errors'] and self.job.get('eject_on_completion'):
+            report_data['ejectable_sources_on_success'] = [s for s in self.job['sources'] if os.path.ismount(s)]
         report_data['end_time'] = datetime.now()
         self.job_finished.emit(report_data)
 
@@ -309,6 +407,7 @@ class TransferWorker(QThread):
         """
         src_size = os.path.getsize(src_path)
         copied_bytes = 0
+        last_emit = 0.0
         
         # Open all file handles at once
         dest_files = []
@@ -320,7 +419,7 @@ class TransferWorker(QThread):
             with open(src_path, 'rb') as fsrc:
                 while True:
                     while self.is_paused: time.sleep(0.5)
-                    if self.is_cancelled: raise InterruptedError("Copy cancelled by user")
+                    if self.is_cancelled: raise TransferCancelled()
                     
                     buf = fsrc.read(self.CHUNK_SIZE)
                     if not buf:
@@ -336,11 +435,20 @@ class TransferWorker(QThread):
 
                     copied_bytes += len(buf)
                     percent = int((copied_bytes / src_size) * 100) if src_size > 0 else 100
-                    self.file_progress.emit(percent, "Copying...", src_path, 0)
+                    now = time.monotonic()
+                    if now - last_emit >= 0.1:
+                        last_emit = now
+                        self.file_progress.emit(percent, "Copying...", src_path, 0)
+                self.file_progress.emit(100, "Copying...", src_path, 0)
         
         finally:
             # Ensure all destination files are closed
             for fdst in dest_files:
+                try:
+                    fdst.flush()
+                    os.fsync(fdst.fileno())
+                except OSError:
+                    pass
                 fdst.close()
 
         # Copy file metadata (timestamps, etc.) after closing
@@ -349,15 +457,33 @@ class TransferWorker(QThread):
                 shutil.copystat(src_path, dest_path)
 
     def _calculate_hash(self, file_path, method):
-        """
-        Calculates the hash of a file. Used for destination verification.
-        """
-        hasher = xxhash.xxh64() if method == "xxHash (Fast)" else hashlib.md5()
-        with open(file_path, "rb") as f:
-            while chunk := f.read(self.CHUNK_SIZE):
-                hasher.update(chunk)
-        return hasher.hexdigest()
-        
+        try:
+            stat = os.stat(file_path)
+            hash_type = 'xxhash64' if method in ('xxHash (Fast)', 'xxhash64') else 'md5'
+            cached = None
+            try:
+                cached = db.cache_get_hash(file_path, stat.st_size, stat.st_mtime, hash_type)
+            except Exception:
+                cached = None
+            if cached:
+                return cached
+            hasher = xxhash.xxh64() if method in ('xxHash (Fast)', 'xxhash64') else hashlib.md5()
+            with open(file_path, 'rb') as f:
+                while chunk := f.read(self.CHUNK_SIZE):
+                    hasher.update(chunk)
+            digest = hasher.hexdigest()
+            try:
+                db.cache_put_hash(file_path, stat.st_size, stat.st_mtime, hash_type, digest)
+            except Exception:
+                pass
+            return digest
+        except OSError:
+            hasher = xxhash.xxh64() if method in ('xxHash (Fast)', 'xxhash64') else hashlib.md5()
+            with open(file_path, 'rb') as f:
+                while chunk := f.read(self.CHUNK_SIZE):
+                    hasher.update(chunk)
+            return hasher.hexdigest()
+
     def pause(self): self.is_paused = True
     def resume(self): self.is_paused = False
     def cancel(self): self.is_cancelled = True; self.is_paused = False
@@ -395,7 +521,11 @@ class MHLVerifyWorker(QThread):
                     self.job_finished.emit(report_data)
                     return
                 relative_path, expected_hash, hash_type, size = file_info
-                full_path = os.path.join(target_dir, relative_path)
+                if os.path.isabs(relative_path):
+                    full_path = relative_path
+                    report_data.setdefault('warnings', []).append(f"Absolute path in manifest: {relative_path}")
+                else:
+                    full_path = os.path.join(target_dir, relative_path)
                 file_report = {'path': full_path, 'expected_hash': expected_hash, 'hash_type': hash_type}
                 if not os.path.exists(full_path):
                     file_report['status'] = 'Missing'
@@ -427,35 +557,55 @@ class MHLVerifyWorker(QThread):
         files = []
         tree = ET.parse(file_path)
         root = tree.getroot()
-        ns = {'mhl': 'http://www.movielabs.com/ACF/MHL/v1.0'}
-        hash_elements = root.findall('.//mhl:hash', ns)
-        if not hash_elements:
-            hash_elements = root.findall('.//hash')
+        def local(tag): return tag.split('}')[-1]
+        hash_elements = [el for el in root.iter() if local(el.tag) == 'hash']
         for hash_elem in hash_elements:
-            file_path_elem = hash_elem.find('mhl:file', ns) or hash_elem.find('file')
-            size_elem = hash_elem.find('mhl:size', ns) or hash_elem.find('size')
+            children = {local(child.tag): child for child in hash_elem}
+            file_path_elem = children.get('file')
+            size_elem = children.get('size')
             hash_val, hash_type = None, None
-            xxhash64_elem = hash_elem.find('mhl:xxhash64', ns) or hash_elem.find('xxhash64')
-            md5_elem = hash_elem.find('mhl:md5', ns) or hash_elem.find('md5')
-            if xxhash64_elem is not None:
-                hash_val, hash_type = xxhash64_elem.text, 'xxhash64'
-            elif md5_elem is not None:
-                hash_val, hash_type = md5_elem.text, 'md5'
-            if file_path_elem is not None and hash_val:
+            if 'xxhash64' in children:
+                hash_val, hash_type = children['xxhash64'].text, 'xxhash64'
+            elif 'md5' in children:
+                hash_val, hash_type = children['md5'].text, 'md5'
+            if file_path_elem is not None and file_path_elem.text and hash_val and size_elem is not None and size_elem.text:
                 files.append((file_path_elem.text, hash_val, hash_type, int(size_elem.text)))
+        if not files:
+            raise ValueError(f"No hash entries found in MHL file: {file_path}")
         return files
     def _calculate_hash(self, file_path, method):
-        hasher = xxhash.xxh64() if method == "xxhash64" else hashlib.md5()
-        with open(file_path, "rb") as f:
-            while chunk := f.read(self.CHUNK_SIZE):
-                hasher.update(chunk)
-        return hasher.hexdigest()
+        try:
+            stat = os.stat(file_path)
+            hash_type = 'xxhash64' if method in ('xxHash (Fast)', 'xxhash64') else 'md5'
+            cached = None
+            try:
+                cached = db.cache_get_hash(file_path, stat.st_size, stat.st_mtime, hash_type)
+            except Exception:
+                cached = None
+            if cached:
+                return cached
+            hasher = xxhash.xxh64() if method in ('xxHash (Fast)', 'xxhash64') else hashlib.md5()
+            with open(file_path, 'rb') as f:
+                while chunk := f.read(self.CHUNK_SIZE):
+                    hasher.update(chunk)
+            digest = hasher.hexdigest()
+            try:
+                db.cache_put_hash(file_path, stat.st_size, stat.st_mtime, hash_type, digest)
+            except Exception:
+                pass
+            return digest
+        except OSError:
+            hasher = xxhash.xxh64() if method in ('xxHash (Fast)', 'xxhash64') else hashlib.md5()
+            with open(file_path, 'rb') as f:
+                while chunk := f.read(self.CHUNK_SIZE):
+                    hasher.update(chunk)
+            return hasher.hexdigest()
     def pause(self): self.is_paused = True
     def resume(self): self.is_paused = False
     def cancel(self): self.is_cancelled = True; self.is_paused = False
 
 class ReportWorker(QThread):
-    finished = Signal(bool, str, str)
+    done = Signal(bool, str, str)
     def __init__(self, report_generator_func, report_data, file_path, parent=None):
         super().__init__(parent)
         self.report_generator_func = report_generator_func
@@ -464,6 +614,6 @@ class ReportWorker(QThread):
     def run(self):
         try:
             self.report_generator_func(self.report_data, self.file_path)
-            self.finished.emit(True, self.file_path, "")
+            self.done.emit(True, self.file_path, "")
         except Exception as e:
-            self.finished.emit(False, self.file_path, str(e))
+            self.done.emit(False, self.file_path, str(e))

@@ -7,6 +7,9 @@ from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QMessageBox
 
 from workers import TransferWorker, PostProcessWorker, MHLVerifyWorker, ScanWorker
+from utils import find_source_dest_conflicts
+from app_models import Job, JobStatus
+import db
 
 class JobManager(QObject):
     job_list_changed = Signal()
@@ -42,6 +45,14 @@ class JobManager(QObject):
         self.speed_history = deque(maxlen=20) # Store last 20 data points (time, bytes)
         self.last_progress_update_time = 0
 
+    def _normalize_queues(self):
+        self.job_queue = [Job.coerce(j) for j in self.job_queue]
+        self.completed_jobs = [Job.coerce(j) for j in self.completed_jobs]
+        self.post_process_queue = [Job.coerce(j) for j in self.post_process_queue]
+
+    def _project_path(self):
+        return getattr(self.window, 'project_path', None)
+
     def create_job_from_ui(self):
         if self.scan_worker and self.scan_worker.isRunning():
             return
@@ -51,6 +62,12 @@ class JobManager(QObject):
 
         if not sources or not destinations:
             QMessageBox.warning(self.window, "Missing Paths", "Please add at least one source and one destination.")
+            return
+
+        conflicts = find_source_dest_conflicts(sources, destinations)
+        if conflicts:
+            conflict_text = "\n".join(f"• {s}  ⇄  {d}" for s, d in conflicts)
+            QMessageBox.warning(self.window, "Overlapping Paths", "The following sources and destinations overlap. Copying onto a source would destroy the original media:\n\n" + conflict_text)
             return
 
         job_params = {
@@ -64,9 +81,10 @@ class JobManager(QObject):
             "eject_on_completion": self.window.eject_checkbox.isChecked(),
             "skip_existing": self.window.skip_existing_checkbox.isChecked(),
             "resume_partial": self.window.resume_checkbox.isChecked(),
+            "destination_roles": self.window.dest_frame.path_list.get_roles(),
             "metadata": self.window.source_metadata,
             "verification_mode": self.window.global_settings.get("verification_mode", "full"),
-            "defer_post_process": self.window.global_settings.get("defer_post_process", False)
+            "defer_post_process": self.window.global_settings.get("defer_post_process", True)
         }
 
         self.scan_worker = ScanWorker(job_params)
@@ -84,22 +102,23 @@ class JobManager(QObject):
                 common_base = os.path.dirname(os.path.commonpath(paths))
                 destinations.add(common_base)
 
-        job = {
-            "id": job_id,
-            "sources": job_params['sources'],
-            "destinations": list(destinations),
-            "resolved_dests": job_params['resolved_dests'],
-            "checksum_method": job_params['checksum_method'],
-            "status": "Queued",
-            "eject_on_completion": job_params['eject_on_completion'],
-            "skip_existing": job_params['skip_existing'],
-            "resume_partial": job_params['resume_partial'],
-            "metadata": job_params['metadata'],
-            "verification_mode": job_params['verification_mode'],
-            "defer_post_process": job_params['defer_post_process'],
-            "report": {"total_size": job_params['total_size']}
-        }
-        
+        job = Job(
+            id=job_id,
+            status=JobStatus.QUEUED,
+            sources=job_params['sources'],
+            destinations=list(destinations),
+            resolved_dests=job_params['resolved_dests'],
+            checksum_method=job_params['checksum_method'],
+            eject_on_completion=job_params['eject_on_completion'],
+            skip_existing=job_params['skip_existing'],
+            resume_partial=job_params['resume_partial'],
+            destination_roles=job_params['destination_roles'],
+            metadata=job_params['metadata'],
+            verification_mode=job_params['verification_mode'],
+            defer_post_process=job_params['defer_post_process'],
+            report={"total_size": job_params['total_size']}
+        )
+
         self.add_job_to_queue(job)
         self.window.card_counter += 1
 
@@ -107,15 +126,24 @@ class JobManager(QObject):
         self.max_concurrent_jobs = count
 
     def get_all_jobs(self):
-        active_jobs = [worker.job for worker in self.active_workers]
-        return active_jobs + self.job_queue + self.completed_jobs
+        self._normalize_queues()
+        active_jobs = [worker.job.to_dict() for worker in self.active_workers]
+        return active_jobs + [j.to_dict() for j in self.job_queue] + [j.to_dict() for j in self.completed_jobs]
 
     def clear_completed_jobs(self):
         self.completed_jobs.clear()
         self.job_list_changed.emit()
 
     def add_job_to_queue(self, job):
-        self.job_queue.append(job)
+        self._normalize_queues()
+        coerced = Job.coerce(job)
+        self.job_queue.append(coerced)
+        proj = self._project_path()
+        if proj:
+            try:
+                db.upsert_job(coerced.to_dict(), proj)
+            except Exception:
+                pass
         self.job_list_changed.emit()
         if self.is_running:
             self._start_available_jobs()
@@ -124,27 +152,137 @@ class JobManager(QObject):
         if self.is_running:
             QMessageBox.warning(self.window, "Cannot Remove Job", "Jobs cannot be removed while the queue is running.")
             return
+        self._normalize_queues()
+        proj = self._project_path()
         initial_len = len(self.job_queue)
-        self.job_queue = [job for job in self.job_queue if job['id'] != job_id_to_remove]
+        self.job_queue = [job for job in self.job_queue if job.id != job_id_to_remove]
         if len(self.job_queue) < initial_len:
+            if proj:
+                try:
+                    db.delete_job(job_id_to_remove, proj)
+                except Exception:
+                    pass
             self.job_list_changed.emit()
             self.queue_state_changed.emit(self.is_running, self.job_queue)
             return
         initial_len = len(self.completed_jobs)
-        self.completed_jobs = [job for job in self.completed_jobs if job['id'] != job_id_to_remove]
+        self.completed_jobs = [job for job in self.completed_jobs if job.id != job_id_to_remove]
         if len(self.completed_jobs) < initial_len:
+            if proj:
+                try:
+                    db.delete_job(job_id_to_remove, proj)
+                except Exception:
+                    pass
             self.job_list_changed.emit()
             return
+
+    def count_interrupted(self):
+        proj = self._project_path()
+        try:
+            return db.count_interrupted_jobs(proj) if proj else 0
+        except Exception:
+            return 0
+
+    def requeue_interrupted(self):
+        self._normalize_queues()
+        proj = self._project_path()
+        if not proj:
+            return 0
+        restored = []
+        existing_ids = {j.id for j in self.job_queue}
+        for data in db.get_interrupted_jobs(proj):
+            job = Job.coerce(data)
+            job.status = JobStatus.QUEUED
+            if job.id in existing_ids or any(w.job.id == job.id for w in self.active_workers):
+                continue
+            restored.append(job)
+            existing_ids.add(job.id)
+        if restored:
+            self.job_queue.extend(restored)
+            self.job_list_changed.emit()
+            if self.is_running:
+                self._start_available_jobs()
+        return len(restored)
+
+    def discard_interrupted(self):
+        proj = self._project_path()
+        if proj:
+            try:
+                db.mark_jobs_status('Cancelled', proj)
+            except Exception:
+                pass
+
+    def retry_failed_files(self, job_dict):
+        if isinstance(job_dict, dict):
+            report = job_dict.get('report') or {}
+            resolved_orig = job_dict.get('resolved_dests') or {}
+            sources = job_dict.get('sources') or []
+            destinations = job_dict.get('destinations') or []
+            destination_roles = job_dict.get('destination_roles') or {}
+            checksum_method = job_dict.get('checksum_method') or 'xxHash (Fast)'
+            verification_mode = job_dict.get('verification_mode', 'full')
+            metadata = job_dict.get('metadata') or {}
+        else:
+            return 0
+
+        def _is_failed(file_info):
+            status = file_info.get('status', '')
+            return status.startswith('Error') or 'FAILED' in status or 'conflicting' in status or status == 'Size Mismatch or Missing'
+
+        failed_sources = []
+        total_size = 0
+        seen = set()
+        for f in report.get('files', []):
+            src = f.get('source')
+            if not src or src in seen or not _is_failed(f):
+                continue
+            if src not in resolved_orig:
+                continue
+            if not os.path.exists(src):
+                continue
+            seen.add(src)
+            failed_sources.append(src)
+            size = f.get('size')
+            if not size:
+                try:
+                    size = os.path.getsize(src)
+                except OSError:
+                    size = 0
+            total_size += size or 0
+
+        if not failed_sources:
+            return 0
+
+        resolved = {s: list(resolved_orig[s]) for s in failed_sources}
+        new_job = Job(
+            id=f"Job_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{len(self.get_all_jobs()) + 1}",
+            sources=list(sources),
+            destinations=list(destinations),
+            resolved_dests=resolved,
+            destination_roles=dict(destination_roles),
+            checksum_method=checksum_method,
+            verification_mode=verification_mode,
+            skip_existing=True,
+            resume_partial=True,
+            eject_on_completion=False,
+            defer_post_process=True,
+            metadata=dict(metadata),
+            report={'total_size': total_size},
+        )
+        self.add_job_to_queue(new_job)
+        self.job_list_changed.emit()
+        return len(failed_sources)
 
     def start_or_pause_queue(self):
         if not self.is_running:
             if not self.job_queue:
                 return
+            self._normalize_queues()
             self.current_queue_had_errors = False
             self.is_running = True
             self.is_paused = False
-            copy_jobs = [j for j in self.job_queue if j.get("job_type", "copy") == "copy"]
-            self.total_queue_size = sum(j['report']['total_size'] for j in copy_jobs if 'report' in j and 'total_size' in j['report'])
+            copy_jobs = [j for j in self.job_queue if (j.job_type or "copy") == "copy"]
+            self.total_queue_size = sum(j.report.get('total_size', 0) for j in copy_jobs)
             self.total_bytes_processed_in_queue = 0
             self.active_job_progress = {}
             # --- REFACTOR: Reset speed calculation history ---
@@ -168,33 +306,43 @@ class JobManager(QObject):
                     worker.pause()
             self.queue_state_changed.emit(self.is_running, self.job_queue)
 
-    def cancel_queue(self):
+    def cancel_queue(self, force=False):
         if not self.is_running:
             return
-        reply = QMessageBox.question(self.window, "Cancel Queue", "Are you sure you want to cancel all running and queued jobs?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if reply == QMessageBox.Yes:
+        if force or QMessageBox.question(self.window, "Cancel Queue", "Are you sure you want to cancel all running and queued jobs?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+            self._normalize_queues()
+            marked_uids = []
             for worker in self.active_workers[:]:
                 worker.cancel()
-                job = worker.job
-                job['status'] = 'Cancelled'
-                self.job_queue.insert(0, job)
+                worker.job.status = JobStatus.CANCELLED
+                marked_uids.append(worker.job.id)
             for job in self.job_queue:
-                if job['status'] != 'Cancelled':
-                    job['status'] = 'Cancelled'
+                if job.status != JobStatus.CANCELLED:
+                    job.status = JobStatus.CANCELLED
+                    marked_uids.append(job.id)
+            proj = self._project_path()
+            if proj:
+                try:
+                    for uid in marked_uids:
+                        db.update_job_status(uid, proj, 'Cancelled')
+                except Exception:
+                    pass
             self.is_running = False
             self.is_paused = False
             self.job_list_changed.emit()
             self.queue_state_changed.emit(self.is_running, self.job_queue)
 
     def _start_available_jobs(self):
+        self._normalize_queues()
         while len(self.active_workers) < self.max_concurrent_jobs and self.job_queue:
             job = self.job_queue.pop(0)
-            if job['status'] == 'Cancelled':
-                self.completed_jobs.append(job)
+            if job.status == JobStatus.CANCELLED:
+                if not any(existing is job for existing in self.completed_jobs):
+                    self.completed_jobs.append(job)
                 continue
-            job['status'] = 'Running'
-            job_id = job['id']
-            job_type = job.get("job_type", "copy")
+            job.status = JobStatus.RUNNING
+            job_id = job.id
+            job_type = job.job_type or "copy"
             if job_type == "mhl_verify":
                 worker = MHLVerifyWorker(job)
                 worker.progress.connect(lambda p, t, s, e, jid=job_id: self.overall_progress_updated.emit(p, f"Verifying MHL: {t}", s, e))
@@ -262,34 +410,38 @@ class JobManager(QObject):
             self.queue_finished()
 
     def on_job_finished(self, report_data):
+        self._normalize_queues()
         job_id = report_data['job_id']
         finished_worker_job = None
         for worker in self.active_workers:
-            if worker.job['id'] == job_id:
+            if worker.job.id == job_id:
                 finished_worker_job = worker.job
                 break
         if not finished_worker_job:
             return
 
-        # --- START REFACTOR: Remove flawed "true-up" logic ---
-        # The worker's progress signals are now the single source of truth.
-        # This prevents over-counting and negative ETAs.
         self.active_job_progress.pop(job_id, 0)
-        # --- END REFACTOR ---
-        
+
         self.completed_jobs.append(finished_worker_job)
-        finished_worker_job['status'] = report_data['status']
-        finished_worker_job['report'] = report_data
+        finished_worker_job.status = JobStatus.from_label(report_data['status'])
+        finished_worker_job.report = report_data
+
+        proj = self._project_path()
+        if proj:
+            try:
+                db.update_job_status(finished_worker_job.id, proj, report_data['status'], report=report_data)
+            except Exception:
+                pass
 
         status_lower = report_data.get('status', '').lower()
         if 'error' in status_lower or 'failed' in status_lower:
             self.current_queue_had_errors = True
             self.play_sound.emit("error")
-        elif not self.window.global_settings.get("defer_post_process", False) and finished_worker_job.get("job_type", "copy") == "copy":
+        elif not (finished_worker_job.defer_post_process or self.window.global_settings.get("defer_post_process", True)) and (finished_worker_job.job_type or "copy") == "copy":
             self.post_process_queue.append(finished_worker_job)
             self._start_post_processing_if_needed()
         self.job_list_changed.emit()
-        if finished_worker_job.get("job_type") == "mhl_verify" and report_data.get('status') == 'Completed with issues':
+        if (finished_worker_job.job_type or "copy") == "mhl_verify" and report_data.get('status') == 'Completed with issues':
             self.mhl_verify_report_ready.emit(report_data)
         ejectable_sources = report_data.get('ejectable_sources_on_success', [])
         if ejectable_sources:
@@ -308,7 +460,10 @@ class JobManager(QObject):
         
     def run_post_process_for_job(self, job_data):
         if job_data:
-            self.post_process_queue.append(job_data)
+            self._normalize_queues()
+            target_id = job_data.get('id') if isinstance(job_data, dict) else getattr(job_data, 'id', None)
+            internal = next((j for j in self.completed_jobs if j.id == target_id), None)
+            self.post_process_queue.append(internal or Job.coerce(job_data))
             self._start_post_processing_if_needed()
 
     def _start_post_processing_if_needed(self):
@@ -317,8 +472,8 @@ class JobManager(QObject):
         if not self.post_process_queue:
             self.post_process_status_updated.emit("")
             return
-        next_job = self.post_process_queue.pop(0)
-        next_job['status'] = 'Post-processing'
+        next_job = Job.coerce(self.post_process_queue.pop(0))
+        next_job.status = JobStatus.POST_PROCESSING
         self.job_list_changed.emit()
         self.post_process_worker = PostProcessWorker(next_job, self.window.project_path)
         self.post_process_worker.progress.connect(lambda cur, tot, name: self.post_process_status_updated.emit(f"Post-processing: {name} ({cur}/{tot})"))
@@ -328,9 +483,9 @@ class JobManager(QObject):
 
     def _on_file_processed(self, job_id, source_path, updates):
         for job in self.completed_jobs:
-            if job['id'] == job_id:
-                if 'files' in job['report']:
-                    for file_info in job['report']['files']:
+            if job.id == job_id:
+                if 'files' in job.report:
+                    for file_info in job.report['files']:
                         if file_info['source'] == source_path:
                             file_info.update(updates)
                             break
@@ -338,8 +493,8 @@ class JobManager(QObject):
 
     def _on_job_processed(self, job_id):
         for job in self.completed_jobs:
-            if job['id'] == job_id:
-                job['status'] = 'Processed'
+            if job.id == job_id:
+                job.status = JobStatus.PROCESSED
                 break
         self.job_list_changed.emit()
         self._start_post_processing_if_needed()

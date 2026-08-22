@@ -13,9 +13,10 @@ from reportlab.lib.pagesizes import letter, landscape
 from reportlab.lib import colors
 from reportlab.lib.units import inch
 
+from app_logger import get_logger
 from config import APP_NAME, APP_VERSION, FFMPEG_PATH, FFPROBE_PATH
 from utils import format_bytes
-from workers import PostProcessWorker, ReportWorker
+from workers import ReportWorker, is_video_file
 
 class ContactSheetItem(Flowable):
     def __init__(self, image_path, filename, width, height):
@@ -32,7 +33,7 @@ class ContactSheetItem(Flowable):
                 img.hAlign = 'CENTER'
                 img.drawOn(self.canv, 0, 15)
             except Exception as e:
-                print(f"Error drawing image {self.image_path} in contact sheet: {e}")
+                get_logger().warning(f"Error drawing image {self.image_path} in contact sheet: {e}")
                 self.canv.drawString(10, self.height / 2, "Image Error")
         
         self.canv.setFont("Helvetica", 6)
@@ -48,7 +49,11 @@ class ReportManager:
         if 'mhl_file' in report:
             self._generate_report(self._build_mhl_verify_pdf, report, "Report")
         else:
-            self._generate_report(self._build_copy_pdf_interactive, report, "Report")
+            shoot_day = ""
+            shoot_day, ok = QInputDialog.getText(self.window, "Shoot Day", "Enter Shoot Day / Date (for report):")
+            if not ok:
+                shoot_day = ""
+            self._generate_report(lambda r, p: self._build_copy_pdf(r, p, shoot_day), report, "Report")
             
     def save_contact_sheet(self, report):
         self._generate_report(self._build_contact_sheet_pdf, report, "ContactSheet")
@@ -63,14 +68,8 @@ class ReportManager:
         self.window.show_status_message(f"Generating {report_suffix} for {report['job_id']}...", 0)
         
         self.report_worker = ReportWorker(generator_func, report, file_path)
-        self.report_worker.finished.connect(self.on_report_finished)
+        self.report_worker.done.connect(self.on_report_finished)
         self.report_worker.start()
-        
-    def _build_copy_pdf_interactive(self, report, file_path):
-        shoot_day, ok = QInputDialog.getText(self.window, "Shoot Day", "Enter Shoot Day / Date (for report):")
-        if not ok:
-            shoot_day = ""
-        self._build_copy_pdf(report, file_path, shoot_day)
 
     def on_report_finished(self, success, file_path, error_message):
         self.window.clear_status_message()
@@ -226,8 +225,7 @@ class ReportManager:
                             pass
                 elif thumb_mode == "filmstrip":
                     verified_dest = next((d['path'] for d in file['destinations'] if d.get('verified')), None)
-                    worker = PostProcessWorker(None, self.window.project_path)
-                    if verified_dest and worker._is_video_file(verified_dest):
+                    if verified_dest and is_video_file(verified_dest):
                         filmstrip_paths = [file.get('thumbnail')] + self._generate_additional_thumbs(verified_dest, 4)
                         temp_thumbs.extend(filmstrip_paths[1:])
                         filmstrip_imgs = [Image(p, width=80, height=45) for p in filmstrip_paths if p and os.path.exists(p)]
@@ -255,9 +253,9 @@ class ReportManager:
                 file_table = Table(file_details, colWidths=[100, 350])
                 file_table.setStyle(TableStyle([('ALIGN', (0,0), (0,-1), 'RIGHT')]))
                 story.append(file_table)
-                dest_header = [["Destination", "Verified"]]
-                dest_data = [[Paragraph(d['path'], styles['Code']), 'Yes' if d.get('verified') else 'No'] for d in file['destinations']]
-                dest_table = Table(dest_header + dest_data, colWidths=[380, 70])
+                dest_header = [["Destination", "Role", "Verified"]]
+                dest_data = [[Paragraph(d['path'], styles['Code']), d.get('role', ''), 'Yes' if d.get('verified') else 'No'] for d in file['destinations']]
+                dest_table = Table(dest_header + dest_data, colWidths=[310, 70, 70])
                 dest_table.setStyle(TableStyle([('BACKGROUND', (0,0), (-1,0), colors.grey), ('TEXTCOLOR', (0,0), (-1,0), colors.whitesmoke), ('GRID', (0,0), (-1,-1), 1, colors.black)]))
                 story.append(Spacer(1, 6))
                 story.append(dest_table)
@@ -290,7 +288,7 @@ class ReportManager:
                     thumb_paths.append(thumb_path)
             return thumb_paths
         except (subprocess.CalledProcessError, FileNotFoundError, ValueError) as e:
-            print(f"Could not generate filmstrip for {video_path}: {e}")
+            get_logger().warning(f"Could not generate filmstrip for {video_path}: {e}")
             return []
 
     def save_mhl_manifest(self, report):
@@ -298,7 +296,7 @@ class ReportManager:
         file_path, _ = QFileDialog.getSaveFileName(self.window, "Save MHL Manifest", default_name, "MHL Files (*.mhl)")
         if not file_path:
             return
-        root = Element('hashlist', version='1.1')
+        root = Element('hashlist', {'version': '1.1', 'xmlns': 'http://www.movielabs.com/ASC/MHL/v1.0'})
         creatorinfo = SubElement(root, 'creatorinfo')
         SubElement(creatorinfo, 'hostname').text = platform.node()
         SubElement(creatorinfo, 'username').text = os.getlogin()
@@ -329,12 +327,12 @@ class ReportManager:
             return
         with open(file_path, 'w', newline='', encoding='utf-8') as f:
             writer = csv.writer(f)
-            writer.writerow(['Source File', 'Destination File', 'Size (Bytes)', 'Checksum', 'Checksum Method', 'Status'])
+            writer.writerow(['Source File', 'Destination File', 'Role', 'Size (Bytes)', 'Checksum', 'Checksum Method', 'Status'])
             for file in report['files']:
                 for dest in file['destinations']:
                     if dest.get('verified') is True:
                         status = "Verified"
                     else:
-                        status = dest.get('status', 'Verification FAILED') 
-                    writer.writerow([file['source'], dest['path'], file['size'], file['checksum'], report['checksum_method'], status])
+                        status = dest.get('status', 'Verification FAILED')
+                    writer.writerow([file['source'], dest['path'], dest.get('role', ''), file['size'], file['checksum'], report['checksum_method'], status])
         QMessageBox.information(self.window, "Success", f"CSV log saved to {file_path}")
