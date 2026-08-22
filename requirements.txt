@@ -1,8 +1,8 @@
-PySide6
-psutil
-xxhash
-qtawesome
-reportlab
-opencv-python
-Pillow
+PySide6==6.9.2
+psutil==7.0.0
+xxhash==3.5.0
+qtawesome==1.4.0
+reportlab==4.4.3
+opencv-python==4.12.0.88
+Pillow==11.3.0
 rawpy
