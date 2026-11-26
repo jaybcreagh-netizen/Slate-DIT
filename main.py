@@ -246,6 +246,8 @@ class MainWindow(QMainWindow):
         self.overall_progress_bar = QProgressBar()
         self.overall_progress_bar.setTextVisible(True)
         self.overall_progress_bar.setMinimumWidth(350)
+        self.overall_progress_bar.setValue(0)
+        self.overall_progress_bar.setFormat("Queue Idle")
         
         progress_layout.addWidget(self.file_progress_label)
         progress_layout.addWidget(self.overall_progress_bar)
@@ -374,26 +376,39 @@ class MainWindow(QMainWindow):
             self.file_progress_label.setText("Idle")
 
     def update_overall_progress(self, percent, text, speed_mbps, eta_seconds):
-        self.overall_progress_bar.setValue(percent)
-        
-        is_complete = (percent == 100 and text.lower() == "queue completed")
-        self.overall_progress_bar.setProperty("complete", is_complete)
-        self.overall_progress_bar.style().polish(self.overall_progress_bar)
+        bar = self.overall_progress_bar
+        # Workers send -1 while they have nothing measurable yet (e.g. parsing an MHL).
+        bar.setValue(max(0, min(100, percent)))
 
-        if is_complete:
-            self.overall_progress_bar.setFormat(text)
-            self.file_progress_label.setText("Complete")
-        else:
+        finished = percent == 100 and text.lower().startswith("queue completed")
+        is_complete = finished and text.lower() == "queue completed"
+        is_failed = finished and not is_complete
+        if bar.property("complete") != is_complete or bar.property("failed") != is_failed:
+            bar.setProperty("complete", is_complete)
+            bar.setProperty("failed", is_failed)
+            bar.style().unpolish(bar)
+            bar.style().polish(bar)
+
+        if finished:
+            bar.setFormat(text)
+            self.file_progress_label.setText("Complete" if is_complete else "Completed with errors")
+        elif speed_mbps > 0:
             speed_text = f"{speed_mbps:.2f} MB/s"
             eta_text = f"ETA: {format_eta(eta_seconds)}"
-            self.overall_progress_bar.setFormat(f"{percent}% ({speed_text}, {eta_text})")
-        
+            bar.setFormat(f"{percent}% ({speed_text}, {eta_text})")
+        elif percent > 0:
+            bar.setFormat(f"{percent}% - {text}")
+        else:
+            bar.setFormat(text)
+
     def update_job_file_progress(self, job_id, percent, text, path, speed_mbps):
         active_job = self.job_manager.active_workers[0].job if self.job_manager.active_workers else None
         if active_job and active_job['id'] == job_id:
             if speed_mbps > 0:
                 speed_text = f"({speed_mbps:.2f} MB/s)"
                 self.file_progress_label.setText(f"{os.path.basename(path)} - {percent}% {speed_text}")
+            elif path and 0 < percent < 100:
+                self.file_progress_label.setText(f"{os.path.basename(path)} - {text} {percent}%")
             elif path:
                 self.file_progress_label.setText(f"{os.path.basename(path)} - {text}")
             else:

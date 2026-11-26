@@ -1,4 +1,5 @@
 # job_manager.py
+import math
 import time
 import os
 from datetime import datetime
@@ -10,6 +11,10 @@ from workers import TransferWorker, PostProcessWorker, MHLVerifyWorker, ScanWork
 from utils import find_source_dest_conflicts
 from app_models import Job, JobStatus
 import db
+
+# Signal ETA arguments are C ints; a stalled drive must not overflow them.
+MAX_ETA_SECONDS = 2**31 - 1
+
 
 class JobManager(QObject):
     job_list_changed = Signal()
@@ -42,7 +47,7 @@ class JobManager(QObject):
         self.active_job_progress = {}
 
         # --- NEW: Attributes for rolling average speed calculation ---
-        self.speed_history = deque(maxlen=20) # Store last 20 data points (time, bytes)
+        self.speed_history = deque() # (time, bytes) points from the last 10 seconds
         self.last_progress_update_time = 0
 
     def _normalize_queues(self):
@@ -297,7 +302,10 @@ class JobManager(QObject):
             self.speed_history.clear()
             self.queue_start_time = time.monotonic()
             self.last_progress_update_time = self.queue_start_time
+            self.speed_history.append((self.queue_start_time, 0))
             self.queue_state_changed.emit(self.is_running, self.job_queue)
+            # Clear whatever the previous queue left on the bar (e.g. "Queue completed").
+            self.overall_progress_updated.emit(0, "Starting queue...", 0.0, -1)
             self._start_available_jobs()
         else:
             if self.is_paused:
@@ -307,6 +315,9 @@ class JobManager(QObject):
                 # Un-pause timers
                 self.queue_start_time += (time.monotonic() - self.pause_time)
                 self.last_progress_update_time += (time.monotonic() - self.pause_time)
+                # The paused stretch must not count against the transfer speed.
+                self.speed_history.clear()
+                self.speed_history.append((time.monotonic(), self.total_bytes_processed_in_queue))
             else:
                 self.is_paused = True
                 self.pause_time = time.monotonic()
@@ -386,7 +397,7 @@ class JobManager(QObject):
         self.speed_history.append((current_time, self.total_bytes_processed_in_queue))
 
         # Prune old history points (older than 10 seconds)
-        while self.speed_history and current_time - self.speed_history[0][0] > 10:
+        while len(self.speed_history) > 2 and current_time - self.speed_history[0][0] > 10:
             self.speed_history.popleft()
 
         # Calculate rolling average speed
@@ -399,12 +410,16 @@ class JobManager(QObject):
                 overall_speed_mbps = speed_bps / (1024 * 1024)
 
         # Calculate ETA based on the rolling average speed
-        bytes_remaining = self.total_queue_size - self.total_bytes_processed_in_queue
-        overall_eta_seconds = bytes_remaining / (overall_speed_mbps * 1024 * 1024) if overall_speed_mbps > 0 else -1
+        bytes_remaining = max(0, self.total_queue_size - self.total_bytes_processed_in_queue)
+        if overall_speed_mbps > 0:
+            # Round up so a queue with work left never reads as 0 seconds ("Done").
+            overall_eta_seconds = min(math.ceil(bytes_remaining / (overall_speed_mbps * 1024 * 1024)), MAX_ETA_SECONDS)
+        else:
+            overall_eta_seconds = -1
 
         # Calculate overall percentage
-        percent = int((self.total_bytes_processed_in_queue / self.total_queue_size) * 100) if self.total_queue_size > 0 else 0
-        
+        percent = min(100, int((self.total_bytes_processed_in_queue / self.total_queue_size) * 100)) if self.total_queue_size > 0 else 0
+
         text = f"Processing queue... ({len(self.active_workers)} active jobs)"
         self.overall_progress_updated.emit(percent, text, overall_speed_mbps, overall_eta_seconds)
     # --- END REFACTOR ---
@@ -456,15 +471,18 @@ class JobManager(QObject):
             self.ejection_requested.emit(ejectable_sources)
 
     def queue_finished(self):
-        if self.is_running:
-             if not self.current_queue_had_errors:
-                self.play_sound.emit("success")
-                self.overall_progress_updated.emit(100, "Queue completed", 0.0, 0)
-             else:
-                self.overall_progress_updated.emit(100, "Queue completed with errors", 0.0, 0)
+        was_running = self.is_running
         self.is_running = False
         self.is_paused = False
+        # The state change resets the UI to idle, so the completion update has to
+        # come after it or the finished bar is wiped back to 0% immediately.
         self.queue_state_changed.emit(self.is_running, self.job_queue)
+        if was_running:
+            if not self.current_queue_had_errors:
+                self.play_sound.emit("success")
+                self.overall_progress_updated.emit(100, "Queue completed", 0.0, 0)
+            else:
+                self.overall_progress_updated.emit(100, "Queue completed with errors", 0.0, 0)
         
     def run_post_process_for_job(self, job_data):
         if job_data:

@@ -222,6 +222,8 @@ class PostProcessWorker(QThread):
 
 # --- START REFACTOR: Simultaneous Hashing Implementation ---
 class TransferWorker(QThread):
+    # Seconds between live progress updates while a file is being copied or verified.
+    PROGRESS_INTERVAL = 0.1
     progress = Signal(str, float, float, int)
     file_progress = Signal(int, str, str, float)
     job_finished = Signal(dict)
@@ -231,7 +233,8 @@ class TransferWorker(QThread):
         self.job = Job.coerce(job); self.project_path = project_path
         self.is_paused = False; self.is_cancelled = False
         self.CHUNK_SIZE = 4 * 1024 * 1024
-        
+        self._last_progress_emit = 0.0
+
     def run(self):
         checksum_method = self.job.checksum_method
         verification_mode = self.job.verification_mode
@@ -244,6 +247,30 @@ class TransferWorker(QThread):
         
         total_bytes_processed_in_job = 0
         job_start_time = time.monotonic()
+        self._last_progress_emit = 0.0
+
+        def emit_job_progress(bytes_done):
+            elapsed_time = time.monotonic() - job_start_time
+            speed_mbps = (bytes_done / (1024*1024)) / elapsed_time if elapsed_time > 0 else 0
+            bytes_remaining = report_data['total_size'] - bytes_done
+            eta_seconds = bytes_remaining / (speed_mbps * 1024 * 1024) if speed_mbps > 0 else -1
+            self.progress.emit(self.job['id'], bytes_done, speed_mbps, int(eta_seconds))
+
+        def pass_reporter(file_size, pass_index, pass_count, label=None, path=None):
+            # A file is read once per pass (copy, then one read-back per destination
+            # when verifying). Each pass counts for an equal share of the file's size,
+            # so the queue total stays "bytes of source media".
+            def report(pass_bytes):
+                now = time.monotonic()
+                if now - self._last_progress_emit < self.PROGRESS_INTERVAL:
+                    return
+                self._last_progress_emit = now
+                if label:
+                    percent = int((pass_bytes / file_size) * 100) if file_size > 0 else 100
+                    self.file_progress.emit(percent, label, path, 0.0)
+                done_in_file = (pass_index * file_size + pass_bytes) / pass_count
+                emit_job_progress(total_bytes_processed_in_job + done_in_file)
+            return report
 
         destination_roles = self.job.destination_roles or {}
 
@@ -287,11 +314,7 @@ class TransferWorker(QThread):
                         file_info['destinations'].append({'path': d, 'verified': False, 'status': 'Skipped (exists)', 'role': _role_for(d)})
                     report_data['files'].append(file_info)
                     total_bytes_processed_in_job += file_size
-                    elapsed_time = time.monotonic() - job_start_time
-                    speed_mbps = (total_bytes_processed_in_job / (1024*1024)) / elapsed_time if elapsed_time > 0 else 0
-                    bytes_remaining = report_data['total_size'] - total_bytes_processed_in_job
-                    eta_seconds = bytes_remaining / (speed_mbps * 1024 * 1024) if speed_mbps > 0 else -1
-                    self.progress.emit(self.job['id'], total_bytes_processed_in_job, speed_mbps, int(eta_seconds))
+                    emit_job_progress(total_bytes_processed_in_job)
                     continue
 
                 conflicting_dest = None
@@ -313,11 +336,7 @@ class TransferWorker(QThread):
                     report_data['errors'].append(error_str)
                     self.error.emit(error_str, self.job['id'])
                     total_bytes_processed_in_job += file_size
-                    elapsed_time = time.monotonic() - job_start_time
-                    speed_mbps = (total_bytes_processed_in_job / (1024*1024)) / elapsed_time if elapsed_time > 0 else 0
-                    bytes_remaining = report_data['total_size'] - total_bytes_processed_in_job
-                    eta_seconds = bytes_remaining / (speed_mbps * 1024 * 1024) if speed_mbps > 0 else -1
-                    self.progress.emit(self.job['id'], total_bytes_processed_in_job, speed_mbps, int(eta_seconds))
+                    emit_job_progress(total_bytes_processed_in_job)
                     continue
 
                 if self.job.get('skip_existing'):
@@ -330,11 +349,13 @@ class TransferWorker(QThread):
                 source_hash = None
                 hasher = None
                 if verification_mode == "full":
+                    pass_count = 1 + len(dests_to_write)
                     self.file_progress.emit(0, "Copying & Hashing...", source_file_path, 0.0)
                     hasher = xxhash.xxh64() if checksum_method == "xxHash (Fast)" else hashlib.md5()
 
                     # This single call now does the copy and calculates the source hash simultaneously
-                    self._copy_and_hash_file(source_file_path, dests_to_write, hasher)
+                    self._copy_and_hash_file(source_file_path, dests_to_write, hasher,
+                                             on_bytes=pass_reporter(file_size, 0, pass_count))
                     source_hash = hasher.hexdigest()
                     try:
                         db.cache_put_hash(source_file_path, os.path.getsize(source_file_path), os.path.getmtime(source_file_path), 'xxhash64' if checksum_method == 'xxHash (Fast)' else 'md5', source_hash)
@@ -343,13 +364,16 @@ class TransferWorker(QThread):
                     file_info['checksum'] = source_hash
                 else:
                     # If not verifying by hash, just do a simple copy.
+                    pass_count = max(1, len(dests_to_write))
                     self.file_progress.emit(0, "Copying...", source_file_path, 0.0)
-                    for dest_path in dests_to_write:
-                        self._copy_and_hash_file(source_file_path, [dest_path], None) # Pass None for hasher
+                    for copy_index, dest_path in enumerate(dests_to_write):
+                        # Pass None for hasher
+                        self._copy_and_hash_file(source_file_path, [dest_path], None,
+                                                 on_bytes=pass_reporter(file_size, copy_index, pass_count))
 
                 # --- Verification Logic (Largely Unchanged) ---
                 verified_all_dests = True
-                for dest_path in dests_to_write:
+                for dest_index, dest_path in enumerate(dests_to_write):
                     dest_info = {'path': dest_path, 'verified': False}
                     dest_info['role'] = _role_for(dest_path)
                     if not os.path.exists(dest_path) or file_size != os.path.getsize(dest_path):
@@ -361,8 +385,10 @@ class TransferWorker(QThread):
                         dest_info['verified'] = True
                         dest_info['status'] = "Verified (Size Only)"
                     elif verification_mode == "full":
-                        self.file_progress.emit(50, "Verifying...", dest_path, 0.0)
-                        dest_hash = self._calculate_hash(dest_path, checksum_method)
+                        self.file_progress.emit(0, "Verifying...", dest_path, 0.0)
+                        dest_hash = self._calculate_hash(
+                            dest_path, checksum_method,
+                            on_bytes=pass_reporter(file_size, 1 + dest_index, pass_count, "Verifying...", dest_path))
                         if source_hash == dest_hash:
                             dest_info['verified'] = True
                         else:
@@ -396,11 +422,7 @@ class TransferWorker(QThread):
                 self.error.emit(error_str, self.job['id'])
 
             total_bytes_processed_in_job += file_info.get('size', 0)
-            elapsed_time = time.monotonic() - job_start_time
-            speed_mbps = (total_bytes_processed_in_job / (1024*1024)) / elapsed_time if elapsed_time > 0 else 0
-            bytes_remaining = report_data['total_size'] - total_bytes_processed_in_job
-            eta_seconds = bytes_remaining / (speed_mbps * 1024 * 1024) if speed_mbps > 0 else -1
-            self.progress.emit(self.job['id'], total_bytes_processed_in_job, speed_mbps, int(eta_seconds))
+            emit_job_progress(total_bytes_processed_in_job)
 
         if report_data['errors']:
             report_data['status'] = 'Completed with errors'
@@ -409,10 +431,11 @@ class TransferWorker(QThread):
         report_data['end_time'] = datetime.now()
         self.job_finished.emit(report_data)
 
-    def _copy_and_hash_file(self, src_path, dest_paths, hasher):
+    def _copy_and_hash_file(self, src_path, dest_paths, hasher, on_bytes=None):
         """
         Reads the source file once, updating the hasher and writing to all
-        destination files simultaneously.
+        destination files simultaneously. on_bytes(copied_bytes) is called
+        after every chunk so the job can report progress inside a file.
         """
         src_size = os.path.getsize(src_path)
         copied_bytes = 0
@@ -448,6 +471,8 @@ class TransferWorker(QThread):
                     if now - last_emit >= 0.1:
                         last_emit = now
                         self.file_progress.emit(percent, "Copying...", src_path, 0)
+                    if on_bytes:
+                        on_bytes(copied_bytes)
                 self.file_progress.emit(100, "Copying...", src_path, 0)
         
         finally:
@@ -465,7 +490,18 @@ class TransferWorker(QThread):
             if os.path.exists(dest_path):
                 shutil.copystat(src_path, dest_path)
 
-    def _calculate_hash(self, file_path, method):
+    def _hash_file(self, file_path, method, on_bytes=None):
+        hasher = xxhash.xxh64() if method in ('xxHash (Fast)', 'xxhash64') else hashlib.md5()
+        read_bytes = 0
+        with open(file_path, 'rb') as f:
+            while chunk := f.read(self.CHUNK_SIZE):
+                hasher.update(chunk)
+                if on_bytes:
+                    read_bytes += len(chunk)
+                    on_bytes(read_bytes)
+        return hasher.hexdigest()
+
+    def _calculate_hash(self, file_path, method, on_bytes=None):
         try:
             stat = os.stat(file_path)
             hash_type = 'xxhash64' if method in ('xxHash (Fast)', 'xxhash64') else 'md5'
@@ -476,22 +512,14 @@ class TransferWorker(QThread):
                 cached = None
             if cached:
                 return cached
-            hasher = xxhash.xxh64() if method in ('xxHash (Fast)', 'xxhash64') else hashlib.md5()
-            with open(file_path, 'rb') as f:
-                while chunk := f.read(self.CHUNK_SIZE):
-                    hasher.update(chunk)
-            digest = hasher.hexdigest()
+            digest = self._hash_file(file_path, method, on_bytes)
             try:
                 db.cache_put_hash(file_path, stat.st_size, stat.st_mtime, hash_type, digest)
             except Exception:
                 pass
             return digest
         except OSError:
-            hasher = xxhash.xxh64() if method in ('xxHash (Fast)', 'xxhash64') else hashlib.md5()
-            with open(file_path, 'rb') as f:
-                while chunk := f.read(self.CHUNK_SIZE):
-                    hasher.update(chunk)
-            return hasher.hexdigest()
+            return self._hash_file(file_path, method, on_bytes)
 
     def pause(self): self.is_paused = True
     def resume(self): self.is_paused = False
