@@ -136,7 +136,7 @@ class MainWindow(QMainWindow):
         top_layout.setContentsMargins(0,0,0,0)
         top_layout.setSpacing(10)
         self.source_frame = DropFrame("Sources")
-        self.dest_frame = DropFrame("Destinations")
+        self.dest_frame = DropFrame("Destinations", uses_roles=True)
         self.source_frame.path_list.metadata_requested.connect(self.show_metadata_dialog)
         top_layout.addWidget(self.source_frame)
         top_layout.addWidget(self.dest_frame)

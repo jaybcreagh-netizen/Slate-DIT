@@ -337,9 +337,12 @@ class PathListWidget(QListWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.roles = {}
+        self.uses_roles = False  # only the destination list has Primary/Secondary/Tertiary
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self.show_context_menu)
     def _resolve_role(self, path, role):
+        if not self.uses_roles:
+            return None
         if role in DESTINATION_ROLES:
             return role
         existing = self.roles.get(path)
@@ -367,10 +370,12 @@ class PathListWidget(QListWidget):
     def path_exists(self, path_to_check): return path_to_check in self.get_all_paths()
     def get_all_paths(self): return [self.itemWidget(self.item(i)).path for i in range(self.count()) if self.itemWidget(self.item(i))]
     def get_roles(self):
+        if not self.uses_roles:
+            return {}
         paths = self.get_all_paths()
         return {p: self.roles.get(p, "Secondary") for p in paths}
     def set_roles(self, roles):
-        if not roles:
+        if not roles or not self.uses_roles:
             return
         self.roles = dict(roles)
         for i in range(self.count()):
@@ -411,12 +416,13 @@ class PathListWidget(QListWidget):
         metadata_action = QAction("Add/Edit Metadata...", self)
         metadata_action.triggered.connect(lambda: self.metadata_requested.emit(path))
         menu.addAction(metadata_action)
-        role_menu = QMenu("Destination Role", menu)
-        for role in DESTINATION_ROLES:
-            act = QAction(role + ("  ✓" if self.roles.get(path) == role else ""), role_menu)
-            act.triggered.connect(lambda checked=False, p=path, r=role: self._apply_role(p, r))
-            role_menu.addAction(act)
-        menu.addMenu(role_menu)
+        if self.uses_roles:
+            role_menu = QMenu("Destination Role", menu)
+            for role in DESTINATION_ROLES:
+                act = QAction(role + ("  ✓" if self.roles.get(path) == role else ""), role_menu)
+                act.triggered.connect(lambda checked=False, p=path, r=role: self._apply_role(p, r))
+                role_menu.addAction(act)
+            menu.addMenu(role_menu)
         remove_action = QAction("Remove From List", self)
         remove_action.triggered.connect(lambda: self.remove_path(path))
         menu.addAction(remove_action)
@@ -484,7 +490,7 @@ class AnimatedPathListWidget(PathListWidget):
                 break
 
 class DropFrame(QFrame):
-    def __init__(self, title, parent=None):
+    def __init__(self, title, parent=None, uses_roles=False):
         super().__init__(parent)
         self.setObjectName("DropFrame")
         self.setAcceptDrops(True)
@@ -500,6 +506,7 @@ class DropFrame(QFrame):
         self.add_button.setToolTip(f"Add {title.lower()}")
         title_layout.addWidget(self.add_button)
         self.path_list = AnimatedPathListWidget()
+        self.path_list.uses_roles = uses_roles
         main_layout.addLayout(title_layout)
         main_layout.addWidget(self.path_list)
         self.add_button.clicked.connect(self._on_add_clicked)
