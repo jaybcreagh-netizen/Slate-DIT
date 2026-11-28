@@ -161,10 +161,11 @@ QMenuBar::item:selected {
 QProgressBar { 
     text-align: center; 
     border-radius: 5px; 
-    border: 1px solid #444; 
-    color: white; 
+    border: 1px solid #444;
+    background-color: #2c2c2e;
+    color: white;
 }
-QProgressBar::chunk { 
+QProgressBar::chunk {
     background-color: #007aff; 
     border-radius: 4px; 
 }

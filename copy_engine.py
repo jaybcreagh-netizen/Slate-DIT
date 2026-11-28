@@ -113,8 +113,9 @@ def _open_readback(path):
     return f
 
 
-def hash_file(path, method, control=None):
-    """Checksum of a file, read from the drive rather than from memory."""
+def hash_file(path, method, control=None, on_bytes=None):
+    """Checksum of a file, read from the drive rather than from memory.
+    on_bytes(n) is called with the number of bytes just read."""
     hasher = new_hasher(method)
     buf = bytearray(CHUNK_SIZE)
     view = memoryview(buf)
@@ -126,6 +127,8 @@ def hash_file(path, method, control=None):
             if not n:
                 break
             hasher.update(view[:n])
+            if on_bytes:
+                on_bytes(n)
     return hasher.hexdigest()
 
 
@@ -193,11 +196,16 @@ class _DestWriter(threading.Thread):
         self._write(iter(chunks))
 
 
-def copy_file(src, dest_paths, method, mode="full", control=None, on_progress=None):
+def copy_file(src, dest_paths, method, mode="full", control=None, on_progress=None, on_verify=None):
     """
     Copies `src` to every path in `dest_paths` and checks each copy.
 
     mode is "full" (checksum), "size" (file size only) or "none" (no check).
+
+    on_progress(bytes_read, src_size) is called during the copy, and
+    on_verify(bytes_checked, bytes_to_check) while the copies are read back
+    to check their checksums (all destinations together; it may be called
+    from several threads at once, never concurrently with itself).
 
     Returns {'size', 'checksum', 'destinations'} where each destination is
     {'path', 'ok', 'verified', 'status', 'action'}. `ok` is False for any
@@ -276,6 +284,18 @@ def copy_file(src, dest_paths, method, mode="full", control=None, on_progress=No
     checksum = hasher.hexdigest() if hasher and read_complete else ""
     cancelled = []
 
+    # Every destination read back in full mode, written now or already there.
+    to_check = size * (len(writers) + len(same_size_existing)) if mode == "full" else 0
+    checked = [0]
+    verify_lock = threading.Lock()
+
+    def count_checked(n):
+        with verify_lock:
+            checked[0] += n
+            on_verify(checked[0], to_check)
+
+    readback = count_checked if on_verify and to_check else None
+
     def finish_written(i, w):
         result = results[i]
         try:
@@ -285,7 +305,7 @@ def copy_file(src, dest_paths, method, mode="full", control=None, on_progress=No
             if os.path.getsize(w.tmp_path) != size:
                 result['status'] = "Size mismatch"
                 return
-            if mode == "full" and hash_file(w.tmp_path, method, control) != checksum:
+            if mode == "full" and hash_file(w.tmp_path, method, control, readback) != checksum:
                 result['status'] = "Verification FAILED (checksum mismatch)"
                 return
             os.replace(w.tmp_path, w.final_path)
@@ -312,7 +332,7 @@ def copy_file(src, dest_paths, method, mode="full", control=None, on_progress=No
             if i not in same_size_existing:
                 result['status'] = EXISTS_DIFFERENT
             elif mode == "full":
-                if hash_file(path, method, control) == checksum:
+                if hash_file(path, method, control, readback) == checksum:
                     result.update(ok=True, verified=True, action='existing', status="Verified (already at destination)")
                 else:
                     result['status'] = EXISTS_DIFFERENT

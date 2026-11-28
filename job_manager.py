@@ -1,4 +1,5 @@
 # job_manager.py
+import math
 import time
 import queue
 from datetime import datetime
@@ -10,6 +11,10 @@ from app_log import log
 from copy_engine import find_path_conflict
 from keep_awake import KeepAwake
 from workers import TransferWorker, PostProcessWorker, MHLVerifyWorker, ScanWorker
+
+# Signal ETA arguments are C ints; a stalled drive must not overflow them.
+MAX_ETA_SECONDS = 2**31 - 1
+
 
 class JobManager(QObject):
     job_list_changed = Signal()
@@ -40,6 +45,7 @@ class JobManager(QObject):
         self.keep_awake = KeepAwake()
         
         self.total_queue_size = 0
+        self.queue_job_sizes = {}
         self.total_bytes_processed_in_queue = 0
         self.queue_start_time = 0
         self.active_job_progress = {}
@@ -120,20 +126,23 @@ class JobManager(QObject):
         if not self.is_running:
              self.start_or_pause_queue()
 
+    def _track_queue_size(self, job, size):
+        # The bar's 100% is the size of every copy job in this run of the queue.
+        # Jobs are scanned while they copy, so their sizes grow as the scan goes.
+        if self.is_running and job.get("job_type", "copy") == "copy":
+            self.queue_job_sizes[job['id']] = size
+            self.total_queue_size = sum(self.queue_job_sizes.values())
+
     def on_scan_progress(self, job, files_found, current_total_size):
         if 'report' in job:
             job['report']['total_size'] = current_total_size
-        # Force update total queue size if this job is running/queued
-        if self.is_running:
-             copy_jobs = [j for j in self.job_queue if j.get("job_type", "copy") == "copy"]
-             # Recalculate total queue size from ALL jobs, as this one is updating
-             current_queue_total = sum(j['report']['total_size'] for j in copy_jobs)
-             self.total_queue_size = current_queue_total + sum(j['report']['total_size'] for j in self.active_workers if j.get("job_type", "copy") == "copy")
+        self._track_queue_size(job, current_total_size)
 
     def on_scan_finished_update_job(self, job, job_params):
         # Update the job record with final scan details (for report/restart)
         if job['status'] in ("Scanning", "Queued", "Running"):
             job['report']['total_size'] = job_params['total_size']
+            self._track_queue_size(job, job_params['total_size'])
 
         # If the job hasn't started yet (unlikely if queue is running), update status
         if job['status'] == "Scanning":
@@ -155,6 +164,7 @@ class JobManager(QObject):
     def add_job_to_queue(self, job):
         self.job_queue.append(job)
         self.job_list_changed.emit()
+        self._track_queue_size(job, job.get('report', {}).get('total_size', 0))
         if self.is_running:
             self._start_available_jobs()
 
@@ -182,15 +192,19 @@ class JobManager(QObject):
             self.is_running = True
             self.is_paused = False
             copy_jobs = [j for j in self.job_queue if j.get("job_type", "copy") == "copy"]
-            self.total_queue_size = sum(j['report']['total_size'] for j in copy_jobs if 'report' in j and 'total_size' in j['report'])
+            self.queue_job_sizes = {j['id']: j.get('report', {}).get('total_size', 0) for j in copy_jobs}
+            self.total_queue_size = sum(self.queue_job_sizes.values())
             self.total_bytes_processed_in_queue = 0
             self.active_job_progress = {}
             # --- REFACTOR: Reset speed calculation history ---
             self.speed_history.clear()
             self.queue_start_time = time.monotonic()
             self.last_progress_update_time = self.queue_start_time
+            self.speed_history.append((self.queue_start_time, 0))
             self.keep_awake.start()
             self.queue_state_changed.emit(self.is_running, self.job_queue)
+            # Clear whatever the previous queue left on the bar.
+            self.overall_progress_updated.emit(0, "Starting queue...", 0.0, -1)
             self._start_available_jobs()
         else:
             if self.is_paused:
@@ -200,6 +214,9 @@ class JobManager(QObject):
                 # Un-pause timers
                 self.queue_start_time += (time.monotonic() - self.pause_time)
                 self.last_progress_update_time += (time.monotonic() - self.pause_time)
+                # The paused stretch must not count against the transfer speed.
+                self.speed_history.clear()
+                self.speed_history.append((time.monotonic(), self.total_bytes_processed_in_queue))
             else:
                 self.is_paused = True
                 self.pause_time = time.monotonic()
@@ -305,7 +322,7 @@ class JobManager(QObject):
         self.speed_history.append((current_time, self.total_bytes_processed_in_queue))
 
         # Prune old history points (older than 10 seconds)
-        while self.speed_history and current_time - self.speed_history[0][0] > 10:
+        while len(self.speed_history) > 2 and current_time - self.speed_history[0][0] > 10:
             self.speed_history.popleft()
 
         # Calculate rolling average speed
@@ -318,11 +335,15 @@ class JobManager(QObject):
                 overall_speed_mbps = speed_bps / (1024 * 1024)
 
         # Calculate ETA based on the rolling average speed
-        bytes_remaining = self.total_queue_size - self.total_bytes_processed_in_queue
-        overall_eta_seconds = bytes_remaining / (overall_speed_mbps * 1024 * 1024) if overall_speed_mbps > 0 else -1
+        bytes_remaining = max(0, self.total_queue_size - self.total_bytes_processed_in_queue)
+        if overall_speed_mbps > 0:
+            # Round up so a queue with work left never reads as 0 seconds ("Done").
+            overall_eta_seconds = min(math.ceil(bytes_remaining / (overall_speed_mbps * 1024 * 1024)), MAX_ETA_SECONDS)
+        else:
+            overall_eta_seconds = -1
 
         # Calculate overall percentage
-        percent = int((self.total_bytes_processed_in_queue / self.total_queue_size) * 100) if self.total_queue_size > 0 else 0
+        percent = min(100, int((self.total_bytes_processed_in_queue / self.total_queue_size) * 100)) if self.total_queue_size > 0 else 0
         
         text = f"Processing queue... ({len(self.active_workers)} active jobs)"
         self.overall_progress_updated.emit(percent, text, overall_speed_mbps, overall_eta_seconds)

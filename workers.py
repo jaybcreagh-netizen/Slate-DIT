@@ -5,6 +5,7 @@ import time
 import json
 import platform
 import subprocess
+import threading
 import xxhash
 from xml.etree import ElementTree as ET
 from datetime import datetime
@@ -289,6 +290,8 @@ class PostProcessWorker(QThread):
         return os.path.join(temp_dir, thumb_name)
 
 class TransferWorker(QThread):
+    # Seconds between live progress updates while a file is copied or checked.
+    PROGRESS_INTERVAL = 0.1
     progress = Signal(str, float, float, int)
     file_progress = Signal(int, str, str, float)
     job_finished = Signal(dict)
@@ -311,6 +314,22 @@ class TransferWorker(QThread):
         total_bytes_processed_in_job = 0
         job_start_time = time.monotonic()
         file_queue = self.job['file_queue']
+        last_emit = [0.0]
+        emit_lock = threading.Lock()
+
+        def emit_job_progress(bytes_done):
+            elapsed_time = time.monotonic() - job_start_time
+            speed_mbps = (bytes_done / (1024*1024)) / elapsed_time if elapsed_time > 0 else 0
+            self.progress.emit(self.job['id'], bytes_done, speed_mbps, -1)
+
+        def due():
+            # Throttles the queue bar; the copy and the read-backs report from several threads.
+            now = time.monotonic()
+            with emit_lock:
+                if now - last_emit[0] < self.PROGRESS_INTERVAL:
+                    return False
+                last_emit[0] = now
+                return True
         control = copy_engine.Control(lambda: self.is_paused,
                                       lambda: self.is_cancelled or bool(self.job.get('abort_reason')))
         # destination folder -> the verified files in it, for the manifest
@@ -374,12 +393,33 @@ class TransferWorker(QThread):
                 label = "Copying & Hashing..." if verification_mode == "full" else "Copying..."
                 self.file_progress.emit(0, label, source_file_path, 0.0)
 
+                # Each pass over the file counts for an equal share of its size: the
+                # copy, then one read-back per destination when checking checksums.
+                file_size = task['size']
+                to_check = file_size * len(dest_paths) if verification_mode == "full" else 0
+                state = {'copied': 0, 'checked': 0, 'to_check': to_check}
+
+                def report_in_file():
+                    passes = file_size + state['to_check']
+                    done = (state['copied'] + state['checked']) / passes * file_size if passes else 0
+                    emit_job_progress(total_bytes_processed_in_job + min(done, file_size))
+
                 def on_progress(done, total, path=source_file_path):
+                    state['copied'] = done
                     percent = int((done / total) * 100) if total > 0 else 100
                     self.file_progress.emit(percent, "Copying...", path, 0)
+                    if due():
+                        report_in_file()
+
+                def on_verify(done, total, path=source_file_path):
+                    state['checked'], state['to_check'] = done, total
+                    percent = int((done / total) * 100) if total > 0 else 100
+                    self.file_progress.emit(percent, "Verifying...", path, 0)
+                    if due():
+                        report_in_file()
 
                 result = copy_engine.copy_file(source_file_path, dest_paths, checksum_method,
-                                               verification_mode, control, on_progress)
+                                               verification_mode, control, on_progress, on_verify)
                 file_info['size'] = result['size']
                 file_info['checksum'] = result['checksum']
                 file_info['destinations'] = result['destinations']
@@ -413,9 +453,7 @@ class TransferWorker(QThread):
             file_queue.task_done()
 
             total_bytes_processed_in_job += file_info.get('size', 0)
-            elapsed_time = time.monotonic() - job_start_time
-            speed_mbps = (total_bytes_processed_in_job / (1024*1024)) / elapsed_time if elapsed_time > 0 else 0
-            self.progress.emit(self.job['id'], total_bytes_processed_in_job, speed_mbps, -1)
+            emit_job_progress(total_bytes_processed_in_job)
 
         if not report_data['files'] and not report_data['errors']:
             fail("No files were found to copy. Check that the source is connected and readable.")
