@@ -77,5 +77,9 @@ There is also evidence of PyInstaller usage (`hook-PySide6.py`), which suggests 
     *   `ui_components.py`: Reusable UI components.
     *   `utils.py`: Utility functions.
     *   `report_manager.py`: Logic for generating reports.
-    *   `models.py`: Data models.
+    *   `db.py`: Job journal (`~/DIT_Projects/slate.db`) for offering unfinished jobs again after a crash.
+    *   `preset_manager.py`: Offload Presets.
+    *   `services.py`: Drive monitoring and ejecting.
+    *   `camera_detect.py`: Identifies the camera that recorded a card.
+*   **Internals:** See `ARCHITECTURE.md`.
 *   **Resource Management:** The application uses `.qrc` files (`resources.qrc`, `sounds.qrc`) to bundle resources like icons and sounds into the application.

@@ -45,12 +45,21 @@ def format_eta(seconds):
     if mins > 0: return f"{mins}m {secs}s"
     return f"{secs}s"
 
+_command_check_cache = {}
+
+
 def check_command(cmd_path):
+    if cmd_path in _command_check_cache:
+        return _command_check_cache[cmd_path]
     try:
         creationflags = subprocess.CREATE_NO_WINDOW if platform.system() == "Windows" else 0
         subprocess.run([cmd_path, "-version"], capture_output=True, check=True, creationflags=creationflags)
-        return True
-    except (FileNotFoundError, subprocess.CalledProcessError): return False
+        result = True
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        result = False
+    _command_check_cache[cmd_path] = result
+    return result
+
 
 def resolve_path_template(template, user_tokens, card_num, source_name):
     now = datetime.now()

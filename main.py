@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QComboBox, QProgressBar, QMessageBox, QMenu, QInputDialog,
     QFileDialog, QTextEdit, QStatusBar, QToolBar, QSizePolicy, QSplitter
 )
-from PySide6.QtCore import QTimer, QPoint, QUrl, Qt, QFile
+from PySide6.QtCore import QPoint, QUrl, Qt, QFile
 from PySide6.QtGui import QAction, QKeyEvent
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 
@@ -24,13 +24,19 @@ import resources_rc
 
 from config import APP_NAME, PROJECTS_BASE_DIR, get_resource_path
 from app_log import log, setup_logging, LOG_PATH
-from utils import get_icon, format_eta
+from utils import get_icon, format_eta, format_bytes
+from preset_manager import save_preset
 from ui_components import (
-    ProjectManagerDialog, SettingsDialog, MetadataDialog, DropFrame, MHLVerifyDialog, JobListItem, ToggleSwitch
+    ProjectManagerDialog, SettingsDialog, MetadataDialog, DropFrame, MHLVerifyDialog, JobListItem, ToggleSwitch,
+    OffloadPresetDialog
 )
-from workers import EjectWorker
+from services import DriveMonitorService, EjectService
+from camera_detect import CameraDetectWorker
 from job_manager import JobManager
 from report_manager import ReportManager
+from job_manager import failed_files, saveable
+
+
 def _load_fonts():
     if sys.platform != "darwin":
         return
@@ -77,7 +83,10 @@ class MainWindow(QMainWindow):
         self.naming_preset = {}
         self.global_settings = {}
 
-        self.eject_worker = None
+        self.drive_monitor = DriveMonitorService(self)
+        self.eject_service = EjectService(self)
+        self.eject_service.ejection_finished.connect(self._on_ejection_finished)
+        self.camera_detect_workers = []  # one per card being identified
         self.job_item_map = {}
         self.job_manager = JobManager(self)
         self.report_manager = ReportManager(self)
@@ -177,6 +186,8 @@ class MainWindow(QMainWindow):
             QListWidget::item:hover { background-color: #38383a; border-radius: 5px; }
             QListWidget::item:selected { background-color: #404043; border-radius: 5px; border-bottom: 1px solid transparent; }
         """)
+        self.job_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.job_list.customContextMenuRequested.connect(self.show_job_context_menu)
         queue_layout.addWidget(self.job_list)
 
         bottom_layout.addWidget(job_queue_frame, 1)
@@ -188,8 +199,10 @@ class MainWindow(QMainWindow):
 
         self.setStatusBar(QStatusBar(self))
         self.statusBar().hide()
-        self.source_frame.path_list.eject_requested.connect(self.on_eject_requested)
-        self.dest_frame.path_list.eject_requested.connect(self.on_eject_requested)
+        self.source_frame.path_list.eject_requested.connect(self.eject_service.request_eject)
+        self.dest_frame.path_list.eject_requested.connect(self.eject_service.request_eject)
+        self.source_frame.path_list.path_added.connect(self.on_source_added)
+        self.dest_frame.path_list.role_changed.connect(self.on_destination_role_changed)
 
     def _setup_toolbar(self):
         self.toolbar = QToolBar("Main Toolbar")
@@ -243,19 +256,32 @@ class MainWindow(QMainWindow):
 
         self.session_report_button = QPushButton(get_icon("doc.text.fill", "fa5s.file-alt"), " Session Report")
         self.mhl_verify_button = QPushButton(get_icon("checkmark.shield.fill", "fa5s.check-double"), " MHL Verify")
+        self.presets_button = QPushButton(get_icon("square.stack.3d.up.fill", "fa5s.layer-group"), "")
+        self.presets_button.setToolTip("Offload Presets")
         self.settings_button = QPushButton(get_icon("gear", "fa5s.cog"), "")
-        
-        for btn in [self.session_report_button, self.mhl_verify_button, self.settings_button, self.cancel_button]:
+
+        for btn in [self.session_report_button, self.mhl_verify_button, self.presets_button, self.settings_button, self.cancel_button]:
             btn.setObjectName("ToolbarButton")
-        
+
         self.toolbar.addWidget(self.session_report_button)
         self.toolbar.addWidget(self.mhl_verify_button)
+        self.toolbar.addWidget(self.presets_button)
         self.toolbar.addWidget(self.settings_button)
         # --- END NEW FEATURE ---
 
     def show_status_message(self, message, timeout=5000):
         self.statusBar().show()
         self.statusBar().showMessage(message, timeout)
+
+    def on_scan_progress(self, file_count, total_size, source_name):
+        self.show_status_message(
+            f"Scanning {source_name}: {file_count:,} files ({format_bytes(total_size)})", 0
+        )
+
+    def clear_scan_status(self):
+        # Only the scan's own message; a newer one (e.g. "Card identified") stays.
+        if self.statusBar().currentMessage().startswith("Scanning "):
+            self.clear_status_message()
 
     def clear_status_message(self):
         self.statusBar().clearMessage()
@@ -283,6 +309,17 @@ class MainWindow(QMainWindow):
         self.save_template_action.triggered.connect(self.save_job_template)
         file_menu.addAction(self.save_template_action)
         file_menu.addSeparator()
+        self.requeue_action = QAction("Requeue Interrupted Transfers…", self)
+        self.requeue_action.triggered.connect(self.manual_requeue_interrupted)
+        file_menu.addAction(self.requeue_action)
+        file_menu.addSeparator()
+        self.save_preset_action = QAction("Save Offload Preset...", self)
+        self.save_preset_action.triggered.connect(self.save_preset_quick)
+        file_menu.addAction(self.save_preset_action)
+        self.apply_preset_action = QAction("Apply Offload Preset...", self)
+        self.apply_preset_action.triggered.connect(self.show_preset_dialog)
+        file_menu.addAction(self.apply_preset_action)
+        file_menu.addSeparator()
         settings_action = QAction("Settings...", self)
         settings_action.triggered.connect(self.show_settings_dialog)
         file_menu.addAction(settings_action)
@@ -297,9 +334,9 @@ class MainWindow(QMainWindow):
         self.save_template_action.setEnabled(False)
 
     def _setup_drive_monitor(self):
-        self.drive_monitor_timer = QTimer(self)
-        self.drive_monitor_timer.setInterval(3000)
-        self.drive_monitor_timer.timeout.connect(self.check_drives)
+        self.drive_monitor.drives_added.connect(self._on_drives_added)
+        self.drive_monitor.drives_removed.connect(self._on_drives_removed)
+        self.drive_monitor.error.connect(log.warning)
     
     def _connect_manager_signals(self):
         self.job_manager.job_list_changed.connect(self.update_job_list)
@@ -317,6 +354,7 @@ class MainWindow(QMainWindow):
         self.cancel_button.clicked.connect(self.job_manager.cancel_queue)
         self.mhl_verify_button.clicked.connect(self.show_mhl_verify_dialog)
         self.settings_button.clicked.connect(self.show_settings_dialog)
+        self.presets_button.clicked.connect(self.show_preset_dialog)
         self.session_report_button.clicked.connect(self.save_session_report)
 
     def on_queue_state_changed(self, is_running, job_queue):
@@ -387,19 +425,11 @@ class MainWindow(QMainWindow):
         if self.player.source().isValid():
             self.player.play()
     
-    def on_eject_requested(self, path):
-        if self.eject_worker and self.eject_worker.isRunning():
-            return
-        self.eject_worker = EjectWorker(path)
-        self.eject_worker.ejection_finished.connect(self.on_ejection_finished)
-        self.eject_worker.start()
-
-    def on_ejection_finished(self, path, success):
+    def _on_ejection_finished(self, path, success):
         if success:
             QMessageBox.information(self, "Ejection Succeeded", f"Successfully ejected '{os.path.basename(path)}'.")
         else:
             QMessageBox.warning(self, "Ejection Failed", f"Failed to eject '{os.path.basename(path)}'. It may be in use by another application.")
-        self.eject_worker = None
 
     def keyPressEvent(self, event: QKeyEvent):
         if self.job_manager.is_running:
@@ -426,14 +456,16 @@ class MainWindow(QMainWindow):
         is_project_loaded = self.project_path is not None
         self.source_frame.setEnabled(enabled)
         self.dest_frame.setEnabled(enabled)
-        self.checksum_combo.setEnabled(enabled)
+        self.checksum_combo.setEnabled(enabled and self.global_settings.get("verification_mode", "full") != "none")
         self.add_to_queue_button.setEnabled(enabled)
         self.start_queue_button.setEnabled(enabled and (bool(self.job_manager.job_queue) or bool(self.job_manager.active_workers)))
         self.eject_checkbox.setEnabled(enabled)
         self.update_folder_creation_mode()
         self.load_template_action.setEnabled(enabled and is_project_loaded)
         self.save_template_action.setEnabled(enabled and is_project_loaded)
+        self.requeue_action.setEnabled(enabled)
         self.settings_button.setEnabled(enabled)
+        self.presets_button.setEnabled(enabled)
         self.mhl_verify_button.setEnabled(enabled and is_project_loaded)
         self._update_report_buttons_state() # Manage session report button state
         for action in self.menuBar().actions():
@@ -459,27 +491,43 @@ class MainWindow(QMainWindow):
         dialog = MetadataDialog(self.source_metadata.get(path), self)
         if dialog.exec():
             self.source_metadata[path] = dialog.get_data()
-        
-    def check_drives(self):
-        try:
-            current_drives = set(p.mountpoint for p in psutil.disk_partitions())
-        except Exception as e:
-            log.warning("Error getting disk partitions: %s", e)
+
+    def on_source_added(self, path):
+        worker = CameraDetectWorker(path)
+        worker.detected.connect(self.on_card_detected)
+        # Kept until the thread has really ended; dropping it earlier destroys a running thread.
+        worker.finished.connect(lambda w=worker: self.camera_detect_workers.remove(w) if w in self.camera_detect_workers else None)
+        self.camera_detect_workers.append(worker)
+        worker.start()
+
+    def on_card_detected(self, path, result):
+        if not result:
             return
-        new_drives, removed_drives = current_drives - self.mounted_drives, self.mounted_drives - current_drives
-        if new_drives:
-            for drive in new_drives:
-                reply = QMessageBox.question(self, "New Drive Detected", f"New drive '{drive}' detected. Add it as a source?", QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
-                if reply == QMessageBox.Yes:
-                    self.source_frame.path_list.add_path(drive)
-        if removed_drives:
-            all_paths = self.source_frame.path_list.get_all_paths() + self.dest_frame.path_list.get_all_paths()
-            for drive in removed_drives:
-                for path in all_paths:
-                    if path.startswith(drive):
-                        self.source_frame.path_list.remove_path(path)
-                        self.dest_frame.path_list.remove_path(path)
-        self.mounted_drives = current_drives
+        label = result.get('system', '')
+        if result.get('model'):
+            label += f" {result['model']}"
+        if result.get('reel'):
+            label += f" — Reel {result['reel']}"
+        clips = result.get('clip_count', 0)
+        self.show_status_message(f"Card identified: {label} ({clips} clip{'s' if clips != 1 else ''})", 6000)
+        existing = self.source_metadata.get(path) or {}
+        if not existing.get('camera'):
+            existing['camera'] = label
+            self.source_metadata[path] = existing
+
+    def _on_drives_added(self, new_drives):
+        for drive in new_drives:
+            reply = QMessageBox.question(self, "New Drive Detected", f"New drive '{drive}' detected. Add it as a source?", QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+            if reply == QMessageBox.Yes:
+                self.source_frame.path_list.add_path(drive)
+
+    def _on_drives_removed(self, removed_drives):
+        all_paths = self.source_frame.path_list.get_all_paths() + self.dest_frame.path_list.get_all_paths()
+        for drive in removed_drives:
+            for path in all_paths:
+                if path == drive or path.startswith(drive.rstrip(os.sep) + os.sep):
+                    self.source_frame.path_list.remove_path(path)
+                    self.dest_frame.path_list.remove_path(path)
 
     def new_project(self):
         if self.project_path:
@@ -523,11 +571,57 @@ class MainWindow(QMainWindow):
         self._set_controls_enabled(True)
         self._add_to_recent_projects(path)
         try:
-            self.mounted_drives = {p.mountpoint for p in psutil.disk_partitions()}
-            self.drive_monitor_timer.start()
+            self.drive_monitor.start(initial_mounts={p.mountpoint for p in psutil.disk_partitions()})
         except Exception as e:
             log.warning("Could not start drive monitor: %s", e)
         self.show()
+        self._check_interrupted_transfers()
+
+    def _check_interrupted_transfers(self):
+        try:
+            count = self.job_manager.count_interrupted()
+            if not self.job_manager.is_running and count > 0:
+                reply = QMessageBox.question(
+                    self, "Unfinished Transfers",
+                    f"Slate exited with {count} unfinished transfer(s) for this project.\nRe-queue them now? (Already-copied files will be skipped automatically.)",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+                if reply == QMessageBox.Yes:
+                    restored = self.job_manager.requeue_interrupted()
+                    self.update_job_list()
+                    if restored:
+                        self.show_status_message(f"Restored {restored} unfinished transfer(s) to the queue.", 5000)
+                else:
+                    self.job_manager.discard_interrupted()
+        except Exception as e:
+            log.error("Interrupted-transfer check failed: %s", e)
+
+    def manual_requeue_interrupted(self):
+        try:
+            count = self.job_manager.count_interrupted()
+        except Exception as e:
+            log.error("Could not check interrupted transfers: %s", e)
+            return
+        if count == 0:
+            QMessageBox.information(self, "No Unfinished Transfers", "No unfinished transfers found.")
+            return
+        reply = QMessageBox.question(
+            self, "Unfinished Transfers",
+            f"Slate exited with {count} unfinished transfer(s) for this project.\nRe-queue them now? (Already-copied files will be skipped automatically.)",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        try:
+            if reply == QMessageBox.Yes:
+                restored = self.job_manager.requeue_interrupted()
+                self.update_job_list()
+                if restored:
+                    self.show_status_message(f"Restored {restored} unfinished transfer(s) to the queue.", 5000)
+            else:
+                self.job_manager.discard_interrupted()
+        except Exception as e:
+            log.error("Requeue interrupted transfers failed: %s", e)
+
+    def on_destination_role_changed(self, path, role):
+        if self.project_path:
+            self._save_project_state()
 
     def _save_project_state(self):
         if not self.project_path:
@@ -535,9 +629,9 @@ class MainWindow(QMainWindow):
         def dt_handler(o):
             if isinstance(o, datetime):
                 return o.isoformat()
-        runtime_only = ("file_queue", "all_source_files", "resolved_dests", "abort_reason")
-        completed_jobs = [{k: v for k, v in job.items() if k not in runtime_only} for job in self.job_manager.completed_jobs]
+        completed_jobs = [saveable(job) for job in self.job_manager.completed_jobs]
         state = {"sources": self.source_frame.path_list.get_all_paths(), "destinations": self.dest_frame.path_list.get_all_paths(),
+                 "destination_roles": self.dest_frame.path_list.get_roles(),
                  "checksum_method": self.checksum_combo.currentText(), "completed_jobs": completed_jobs,
                  "source_metadata": self.source_metadata, "naming_preset": self.naming_preset, "card_counter": self.card_counter}
         state_path = os.path.join(self.project_path, ".dit_project", "project_state.json")
@@ -564,6 +658,8 @@ class MainWindow(QMainWindow):
                     self.source_frame.path_list.add_path(path)
                 for path in state.get("destinations", []):
                     self.dest_frame.path_list.add_path(path)
+                # Projects saved before roles existed get the default: first is Primary.
+                self.dest_frame.path_list.set_roles(state.get("destination_roles") or {})
                 self.checksum_combo.setCurrentText(state.get("checksum_method", "xxHash (Fast)"))
                 self.source_metadata = state.get("source_metadata", {})
                 self.naming_preset = state.get("naming_preset", {})
@@ -571,10 +667,9 @@ class MainWindow(QMainWindow):
                 loaded_jobs = state.get("completed_jobs", [])
                 for job in loaded_jobs:
                     if 'report' in job and job['report']:
-                        if 'start_time' in job['report'] and isinstance(job['report']['start_time'], str): 
-                            job['report']['start_time'] = datetime.fromisoformat(job['report']['start_time'])
-                        if 'end_time' in job['report'] and isinstance(job['report']['end_time'], str):
-                             job['report']['end_time'] = datetime.fromisoformat(job['report']['end_time'])
+                        for key in ('start_time', 'end_time'):
+                            if isinstance(job['report'].get(key), str):
+                                job['report'][key] = datetime.fromisoformat(job['report'][key])
                 self.job_manager.completed_jobs = loaded_jobs
             except Exception as e:
                 log.error("Error loading project state: %s", e)
@@ -607,8 +702,6 @@ class MainWindow(QMainWindow):
                 self.job_list.addItem(item)
                 self.job_list.setItemWidget(item, job_widget)
                 self.job_item_map[job['id']] = job_widget
-        self.job_list.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.job_list.customContextMenuRequested.connect(self.show_job_context_menu)
         self._update_report_buttons_state() # Update state whenever job list changes
         
     def show_job_context_menu(self, pos: QPoint):
@@ -623,7 +716,8 @@ class MainWindow(QMainWindow):
             return
         menu = QMenu(self)
         menu.setAttribute(Qt.WA_DeleteOnClose)
-        if job_data in self.job_manager.completed_jobs and 'report' in job_data:
+        is_completed = any(j['id'] == job_data['id'] for j in self.job_manager.completed_jobs)
+        if is_completed and 'report' in job_data:
             reports_submenu = QMenu("Save Report", self)
             reports_submenu.addAction("Transfer Report (PDF)...", lambda: self.report_manager.save_pdf_report(job_data['report']))
             reports_submenu.addAction("Contact Sheet (PDF)...", lambda: self.report_manager.save_contact_sheet(job_data['report']))
@@ -638,15 +732,28 @@ class MainWindow(QMainWindow):
             menu.addSeparator()
         if job_data.get('status') == 'Completed' and job_data.get("job_type") != "mhl_verify":
             menu.addAction("Run Post-Processing", lambda: self.job_manager.run_post_process_for_job(job_data))
+        if is_completed and job_data.get("job_type", "copy") == "copy" and job_data.get('status') == 'Completed with errors':
+            failed_count = len(failed_files(job_data))
+            if failed_count:
+                menu.addAction(f"Retry {failed_count} Failed File{'s' if failed_count > 1 else ''}...",
+                               lambda: self.retry_failed_files(job_data))
         if menu.actions():
             menu.exec(self.job_list.mapToGlobal(pos))
+
+    def retry_failed_files(self, job_data):
+        count = self.job_manager.retry_failed_files(job_data)
+        if count:
+            self.show_status_message(f"Copying {count} failed file{'s' if count > 1 else ''} again.", 5000)
+        else:
+            QMessageBox.information(self, "Nothing to Retry", "None of the failed files can be tried again. "
+                                    "Check that the card is connected.")
             
     def _show_ejection_dialog(self, sources):
         source_names = "\n".join([f"- {os.path.basename(p)}" for p in sources])
         reply = QMessageBox.question(self, "Eject Sources?", f"The following sources were verified successfully and can be ejected. Eject them now?\n\n{source_names}", QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
         if reply == QMessageBox.Yes:
             for path in sources:
-                self.on_eject_requested(path)
+                self.eject_service.request_eject(path)
 
     def show_copy_problems(self, report_data):
         problems = report_data.get('errors', [])
@@ -720,6 +827,11 @@ class MainWindow(QMainWindow):
     
     def save_settings(self):
         settings = {"global": self.global_settings, "recent_projects": getattr(self, "recent_projects", [])}
+        if hasattr(self, "create_source_folder_checkbox"):
+            settings["transfer_options"] = {
+                "create_source_folder": self.create_source_folder_checkbox.isChecked(),
+                "eject_on_completion": self.eject_checkbox.isChecked()
+            }
         os.makedirs(PROJECTS_BASE_DIR, exist_ok=True)
         with open(self.get_settings_path(), "w") as f:
             json.dump(settings, f, indent=2)
@@ -734,7 +846,12 @@ class MainWindow(QMainWindow):
                 self.job_manager.set_max_concurrent_jobs(self.global_settings.get("concurrent_jobs", 1))
                 self.recent_projects = settings.get("recent_projects", [])
                 self._populate_recent_menu()
-                
+
+                transfer_options = settings.get("transfer_options", {})
+                if transfer_options:
+                    self.create_source_folder_checkbox.setChecked(transfer_options.get("create_source_folder", True))
+                    self.eject_checkbox.setChecked(transfer_options.get("eject_on_completion", False))
+
                 last_project = self.global_settings.get("last_project")
                 if last_project and os.path.exists(last_project):
                     self._load_project(last_project)
@@ -820,7 +937,72 @@ class MainWindow(QMainWindow):
         if not self.job_manager.is_running:
             self.job_manager.start_or_pause_queue()
 
+    def _collect_preset_data(self):
+        return {
+            "destinations": self.dest_frame.path_list.get_all_paths(),
+            "destination_roles": self.dest_frame.path_list.get_roles(),
+            "checksum_method": self.checksum_combo.currentText(),
+            "create_source_folder": self.create_source_folder_checkbox.isChecked(),
+            "eject_on_completion": self.eject_checkbox.isChecked(),
+            "naming_preset": self.naming_preset,
+        }
+
+    def _apply_preset(self, data):
+        if self.job_manager.is_running:
+            QMessageBox.warning(self, "Transfer Running", "Presets cannot be applied while a transfer is running.")
+            return
+        for dest in data.get("destinations", []):
+            if os.path.isdir(dest):
+                self.dest_frame.path_list.add_path(dest)
+        self.dest_frame.path_list.set_roles(data.get("destination_roles") or {})
+        idx = self.checksum_combo.findText(data.get("checksum_method", ""))
+        if idx >= 0:
+            self.checksum_combo.setCurrentIndex(idx)
+        opts = [("create_source_folder", self.create_source_folder_checkbox),
+                ("eject_on_completion", self.eject_checkbox)]
+        for key, widget in opts:
+            if key in data:
+                widget.setChecked(bool(data[key]))
+        naming = data.get("naming_preset") or {}
+        if naming.get("template"):
+            self.naming_preset = naming
+            self.update_folder_creation_mode()
+        self.show_status_message(f"Preset applied: {data.get('name', 'preset')}", 4000)
+        if self.project_path:
+            self._save_project_state()
+
+    def show_preset_dialog(self):
+        dialog = OffloadPresetDialog(self._collect_preset_data, self)
+        dialog.preset_applied.connect(self._apply_preset)
+        dialog.exec()
+
+    def save_preset_quick(self):
+        name, ok = QInputDialog.getText(self, "Save Offload Preset", "Preset name:")
+        if not ok or not name.strip():
+            return
+        try:
+            save_preset(name, self._collect_preset_data())
+            self.show_status_message(f"Preset saved: {name.strip()}", 4000)
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Could not save preset: {e}")
+
+    def save_job_template(self):
+        default_name = f"{os.path.basename(self.project_path or 'Untitled')}_Template.dittemplate"
+        file_path, _ = QFileDialog.getSaveFileName(self, "Save Job Template", default_name, "DIT Templates (*.dittemplate)")
+        if not file_path:
+            return
+        template_data = { "destinations": self.dest_frame.path_list.get_all_paths(), "destination_roles": self.dest_frame.path_list.get_roles(), "checksum_method": self.checksum_combo.currentText(), "create_source_folder": self.create_source_folder_checkbox.isChecked(), "eject_on_completion": self.eject_checkbox.isChecked() }
+        try:
+            with open(file_path, 'w') as f:
+                json.dump(template_data, f, indent=2)
+            QMessageBox.information(self, "Success", "Job template saved successfully.")
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Could not save template: {e}")
+
     def load_job_template(self):
+        if self.job_manager.is_running:
+            QMessageBox.warning(self, "Transfer Running", "Templates cannot be loaded while a transfer is running.")
+            return
         file_path, _ = QFileDialog.getOpenFileName(self, "Load Job Template", "", "DIT Templates (*.dittemplate)")
         if not file_path:
             return
@@ -831,25 +1013,25 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Error", f"Could not load template: {e}")
             return
         self.dest_frame.path_list.clear()
-        for path in template_data.get("destinations", []):
-            self.dest_frame.path_list.add_path(path)
-        self.checksum_combo.setCurrentText(template_data.get("checksum_method", "xxHash (Fast)"))
-        self.create_source_folder_checkbox.setChecked(template_data.get("create_source_folder", True))
-        self.eject_checkbox.setChecked(template_data.get("eject_on_completion", False))
+        missing = []
+        for dest in template_data.get("destinations", []):
+            if os.path.isdir(dest):
+                self.dest_frame.path_list.add_path(dest)
+            else:
+                missing.append(dest)
+        self.dest_frame.path_list.set_roles(template_data.get("destination_roles") or {})
+        if missing:
+            QMessageBox.warning(self, "Destinations Not Found", "These destinations from the template are not connected:\n\n" + "\n".join(missing))
+        idx = self.checksum_combo.findText(template_data.get("checksum_method", ""))
+        if idx >= 0:
+            self.checksum_combo.setCurrentIndex(idx)
+        toggles = [("create_source_folder", self.create_source_folder_checkbox),
+                   ("eject_on_completion", self.eject_checkbox)]
+        for key, widget in toggles:
+            if key in template_data:
+                widget.setChecked(bool(template_data[key]))
         self.update_folder_creation_mode()
-
-    def save_job_template(self):
-        default_name = f"{os.path.basename(self.project_path or 'Untitled')}_Template.dittemplate"
-        file_path, _ = QFileDialog.getSaveFileName(self, "Save Job Template", default_name, "DIT Templates (*.dittemplate)")
-        if not file_path:
-            return
-        template_data = { "destinations": self.dest_frame.path_list.get_all_paths(), "checksum_method": self.checksum_combo.currentText(), "create_source_folder": self.create_source_folder_checkbox.isChecked(), "eject_on_completion": self.eject_checkbox.isChecked() }
-        try:
-            with open(file_path, 'w') as f:
-                json.dump(template_data, f, indent=2)
-            QMessageBox.information(self, "Success", "Job template saved successfully.")
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Could not save template: {e}")
+        self.show_status_message(f"Job template loaded: {os.path.basename(file_path)}", 4000)
 
     def closeEvent(self, event):
         if self.job_manager.is_running:
@@ -860,8 +1042,15 @@ class MainWindow(QMainWindow):
         # Stop the background work and wait for it, so nothing is still
         # writing when the window closes.
         self.job_manager.shutdown()
+        self.drive_monitor.stop()
+        for worker in list(self.camera_detect_workers):
+            worker.wait(5000)
         if self.project_path:
             self._save_project_state()
+        try:
+            self.save_settings()
+        except OSError as e:
+            log.warning("Could not save settings: %s", e)
         log.info("%s closed", APP_NAME)
         event.accept()
 

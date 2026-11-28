@@ -1,6 +1,5 @@
 import unittest
 import queue
-import time
 import os
 import shutil
 from unittest.mock import MagicMock

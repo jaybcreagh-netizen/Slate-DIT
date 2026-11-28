@@ -25,9 +25,45 @@ from app_log import log
 from config import APP_NAME, APP_VERSION, FFMPEG_PATH, FFPROBE_PATH
 from utils import check_command, format_bytes, resolve_path_template
 
+
+VIDEO_EXTENSIONS = ('.mov', '.mp4', '.mxf', '.avi', '.r3d', '.braw')
+
+
+def is_video_file(file_path):
+    return file_path.lower().endswith(VIDEO_EXTENSIONS)
+
+
+def resolve_dest_roots(job_params):
+    """
+    source -> the folder at each destination (in order) that will hold its files.
+    Worked out once, when the job is made, so a copy that runs past midnight
+    does not split one card across two dated folders, and a job that is run
+    again (after a crash, or to retry failed files) writes into exactly the
+    folders it used the first time.
+    """
+    destinations = job_params['destinations']
+    known = job_params.get('dest_roots') or {}
+    roots = {}
+    for source_path in job_params['sources']:
+        if len(known.get(source_path) or ()) == len(destinations):
+            roots[source_path] = list(known[source_path])
+            continue
+        source_folder_name = os.path.basename(source_path.rstrip(os.path.sep))
+        if job_params.get('has_template'):
+            sub = resolve_path_template(job_params['naming_preset']['template'], job_params['naming_preset'],
+                                        job_params['card_counter'], source_folder_name)
+        elif job_params.get('create_source_folder'):
+            sub = source_folder_name
+        else:
+            sub = None
+        roots[source_path] = [os.path.join(d, sub) if sub else d for d in destinations]
+    return roots
+
+
 class ScanWorker(QThread):
     scan_finished = Signal(dict)
-    scan_progress = Signal(int, int) # files_found, current_total_size
+    scan_progress = Signal(int, float, str)  # files found, bytes found, card being scanned
+    PROGRESS_INTERVAL = 0.1
 
     def __init__(self, job_params, file_queue, parent=None):
         super().__init__(parent)
@@ -51,20 +87,6 @@ class ScanWorker(QThread):
         else:
             self._report_problem(message)
 
-    def _dest_root(self, dest_root, source_path):
-        """The folder at this destination that will hold this source's files."""
-        source_folder_name = os.path.basename(source_path.rstrip(os.path.sep))
-        if self.job_params['has_template']:
-            return os.path.join(dest_root, resolve_path_template(
-                self.job_params['naming_preset']['template'],
-                self.job_params['naming_preset'],
-                self.job_params['card_counter'],
-                source_folder_name
-            ))
-        if self.job_params['create_source_folder']:
-            return os.path.join(dest_root, source_folder_name)
-        return dest_root
-
     def _report_problem(self, message):
         # Anything the scan could not read is passed to the copy as a problem,
         # so the job cannot finish green with files missing.
@@ -77,6 +99,12 @@ class ScanWorker(QThread):
         total_size = 0
         resolved_dests = {}
         files_found = 0
+        # The first report waits one interval, so the queue bar's total is not
+        # set from the first file alone (the bar would jump, then fall back).
+        last_emit = time.monotonic()
+        # Retrying failed files: walk the card as usual but only copy these.
+        only_files = set(self.job_params.get('only_files') or ()) or None
+        dest_roots_by_source = resolve_dest_roots(self.job_params)
 
         try:
             # Free space on each destination drive now, before anything is written.
@@ -94,9 +122,8 @@ class ScanWorker(QThread):
                     needed_on.setdefault(drive, 0)
 
             for source_path in sources:
-                # Worked out once per source, so a copy that runs past midnight
-                # does not split one card across two dated folders.
-                dest_roots = [self._dest_root(d, source_path) for d in destinations]
+                dest_roots = dest_roots_by_source[source_path]
+                source_name = os.path.basename(source_path.rstrip(os.sep)) or source_path
 
                 def on_walk_error(error, source_path=source_path):
                     self._report_problem(f"Could not read '{error.filename or source_path}': {error.strerror or error}")
@@ -108,6 +135,8 @@ class ScanWorker(QThread):
                         if self.stop:
                             break
                         full_path = os.path.join(root, file)
+                        if only_files is not None and full_path not in only_files:
+                            continue
                         try:
                             file_size = os.path.getsize(full_path)
                         except OSError as e:
@@ -142,8 +171,10 @@ class ScanWorker(QThread):
                         }
                         self.file_queue.put(task)
 
-                        if files_found % 10 == 0:
-                            self.scan_progress.emit(files_found, total_size)
+                        now = time.monotonic()
+                        if now - last_emit >= self.PROGRESS_INTERVAL:
+                            last_emit = now
+                            self.scan_progress.emit(files_found, float(total_size), source_name)
         except Exception as e:
             self._report_problem(f"The scan stopped early: {e}")
         finally:
@@ -152,6 +183,7 @@ class ScanWorker(QThread):
         self.job_params['all_source_files'] = all_source_files
         self.job_params['total_size'] = total_size
         self.job_params['resolved_dests'] = resolved_dests
+        self.job_params['dest_roots'] = dest_roots_by_source
         self.scan_finished.emit(self.job_params)
 
 class EjectWorker(QThread):
@@ -221,7 +253,7 @@ class PostProcessWorker(QThread):
                 self.file_processed.emit(job_id, file_info['source'], updates)
         self.job_processed.emit(job_id)
     def _is_video_file(self, file_path):
-        return any(file_path.lower().endswith(ext) for ext in ['.mov', '.mp4', '.mxf', '.avi', '.r3d', '.braw'])
+        return is_video_file(file_path)
     def _is_image_file(self, file_path):
         return any(file_path.lower().endswith(ext) for ext in ['.jpg', '.jpeg', '.tif', '.tiff', '.png', '.dng', '.cr2', '.cr3', '.nef', '.arw', '.rw2'])
     def _get_video_metadata(self, file_path):
@@ -334,6 +366,16 @@ class TransferWorker(QThread):
                                       lambda: self.is_cancelled or bool(self.job.get('abort_reason')))
         # destination folder -> the verified files in it, for the manifest
         verified_by_root = {}
+        roles = self.job.get('destination_roles') or {}
+
+        def role_for(path):
+            # The role of the destination this path is on (longest match wins).
+            best, best_len = '', -1
+            for dest_root, role in roles.items():
+                base = dest_root.rstrip(os.sep)
+                if (path == base or path.startswith(base + os.sep)) and len(base) > best_len:
+                    best, best_len = role, len(base)
+            return best
         sources_with_problems = set()
 
         def fail(message, base_source_path=None):
@@ -423,6 +465,8 @@ class TransferWorker(QThread):
                 file_info['size'] = result['size']
                 file_info['checksum'] = result['checksum']
                 file_info['destinations'] = result['destinations']
+                for dest in file_info['destinations']:
+                    dest['role'] = role_for(dest['path'])
 
                 failed = [d for d in result['destinations'] if not d['ok']]
                 if failed:
@@ -522,6 +566,29 @@ def parse_mhl(file_path):
     return files
 
 
+def ascmhl_generations(folder):
+    """The generation files in an ASC MHL history folder ("ascmhl"), oldest first."""
+    names = sorted(n for n in os.listdir(folder)
+                   if n.lower().endswith(('.mhl', '.ascmhl')) and not n.startswith('.'))
+    return [os.path.join(folder, n) for n in names]
+
+
+def parse_ascmhl_folder(folder):
+    """
+    Reads every generation in an ASC MHL history folder. A later generation
+    can re-list a file with a new checksum, so the newest entry for each path
+    wins. Paths are relative to the folder that holds the history folder.
+    """
+    generations = ascmhl_generations(folder)
+    if not generations:
+        raise ValueError(f"There are no ASC MHL generation files in '{folder}'.")
+    entries = {}
+    for generation in generations:
+        for relative_path, expected, tag in parse_mhl(generation):
+            entries[relative_path] = (relative_path, expected, tag)
+    return list(entries.values()), os.path.basename(generations[-1])
+
+
 def mhl_hash_matches(tag, expected, actual):
     expected, actual = expected.lower(), actual.lower()
     if expected == actual:
@@ -554,15 +621,28 @@ class MHLVerifyWorker(QThread):
                        'verified_count': 0, 'failed_count': 0, 'missing_count': 0}
         control = copy_engine.Control(lambda: self.is_paused, lambda: self.is_cancelled)
         try:
-            self.progress.emit(-1, "Parsing MHL file...", 0.0, -1)
-            files_to_verify = parse_mhl(mhl_file_path)
+            if os.path.isdir(mhl_file_path):
+                # An ASC MHL history folder. Its paths start at the folder above it.
+                self.progress.emit(-1, "Reading ASC MHL history...", 0.0, -1)
+                files_to_verify, report_data['generation_file'] = parse_ascmhl_folder(mhl_file_path)
+                report_data['ascmhl'] = True
+                if not target_dir:
+                    target_dir = os.path.dirname(os.path.abspath(mhl_file_path.rstrip(os.sep)))
+                    report_data['target_dir'] = target_dir
+            else:
+                self.progress.emit(-1, "Parsing MHL file...", 0.0, -1)
+                files_to_verify = parse_mhl(mhl_file_path)
             total_files = len(files_to_verify)
             if total_files == 0:
                 # Nothing listed means nothing was checked. That is not a pass.
                 raise ValueError("No files are listed in this MHL file, so nothing could be checked.")
             for i, (relative_path, expected_hash, tag) in enumerate(files_to_verify):
                 control.checkpoint()
-                full_path = os.path.join(target_dir, relative_path)
+                if os.path.isabs(relative_path):
+                    full_path = relative_path
+                    report_data.setdefault('warnings', []).append(f"Absolute path in manifest: {relative_path}")
+                else:
+                    full_path = os.path.join(target_dir, relative_path)
                 file_report = {'path': full_path, 'expected_hash': expected_hash, 'hash_type': tag}
                 if not os.path.exists(full_path):
                     file_report['status'] = 'Missing'
@@ -604,7 +684,7 @@ class MHLVerifyWorker(QThread):
     def cancel(self): self.is_cancelled = True; self.is_paused = False
 
 class ReportWorker(QThread):
-    finished = Signal(bool, str, str)
+    done = Signal(bool, str, str)  # not "finished": that name belongs to QThread
     def __init__(self, report_generator_func, report_data, file_path, parent=None):
         super().__init__(parent)
         self.report_generator_func = report_generator_func
@@ -613,6 +693,6 @@ class ReportWorker(QThread):
     def run(self):
         try:
             self.report_generator_func(self.report_data, self.file_path)
-            self.finished.emit(True, self.file_path, "")
+            self.done.emit(True, self.file_path, "")
         except Exception as e:
-            self.finished.emit(False, self.file_path, str(e))
+            self.done.emit(False, self.file_path, str(e))

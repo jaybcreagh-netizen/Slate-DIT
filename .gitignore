@@ -21,3 +21,14 @@ resources/
 # FFmpeg binaries
 ffmpeg
 ffprobe
+
+# Accidental venv dirs (cleanup 2026-08)
+/#/
+/3.11/
+/a/
+/Create/
+/new/
+/one/
+/Python/
+/with/
+pyvenv.cfg
